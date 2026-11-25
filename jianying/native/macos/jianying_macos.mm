@@ -21,6 +21,9 @@ constexpr const char* framebuffer_flag = "NiYienJianyingMacFramebufferInverted";
 constexpr const char* copy_property = "NiYienJianyingMacMetalCopyV1";
 constexpr const char* source_provider_flag = "NiYienJianyingMacSourceProviderV1";
 constexpr const char* source_path_property = "NiYienJianyingSourcePath";
+constexpr const char* source_status_property = "NiYienJianyingSourceStatus";
+using InnerLogWarn = void (*)(const char*);
+InnerLogWarn inner_log_warn = nullptr;
 OfxPlugin* inner = nullptr;
 OfxHost* host = nullptr;
 OfxHost forwarded_host{};
@@ -38,23 +41,25 @@ thread_local unsigned acquired_images = 0;
 thread_local unsigned released_images = 0;
 thread_local const char* current_action = nullptr;
 thread_local const void* current_effect = nullptr;
-thread_local std::string* current_source_value = nullptr;
+struct ActionScope;
+thread_local ActionScope* current_source = nullptr;
 
 struct ActionScope {
     const char* previous;
     const void* previous_effect;
-    std::string* previous_source_value;
+    ActionScope* previous_source;
     std::string source_value;
+    const char* source_status = "unqueried";
     ActionScope(const char* value, const void* effect)
-        : previous(current_action), previous_effect(current_effect), previous_source_value(current_source_value) {
+        : previous(current_action), previous_effect(current_effect), previous_source(current_source) {
         current_action = value;
         current_effect = effect;
-        current_source_value = &source_value;
+        current_source = this;
     }
     ~ActionScope() {
         current_action = previous;
         current_effect = previous_effect;
-        current_source_value = previous_source_value;
+        current_source = previous_source;
     }
 };
 
@@ -63,6 +68,12 @@ template<class... Args> void report_error(const char* format, Args... args) {
     if constexpr (sizeof...(args) == 0) std::fputs(format, stderr);
     else std::fprintf(stderr, format, args...);
     std::fputc('\n', stderr);
+    if (inner_log_warn) {
+        char buffer[512];
+        if constexpr (sizeof...(args) == 0) std::snprintf(buffer, sizeof(buffer), "%s", format);
+        else std::snprintf(buffer, sizeof(buffer), format, args...);
+        inner_log_warn(buffer);
+    }
 }
 
 bool same(const char* a, const char* b) { return a && !std::strcmp(a, b); }
@@ -70,18 +81,21 @@ bool private_property(OfxPropertySetHandle set, const char* key) {
     return host && set == host->host && (same(key, adapter_flag) || same(key, framebuffer_flag)
         || same(key, copy_property) || same(key, source_provider_flag));
 }
+bool source_property(const char* key) {
+    return same(key, source_path_property) || same(key, source_status_property);
+}
 OfxStatus source_property_scope(OfxPropertySetHandle set) {
     const void* effect = current_effect;
-    std::string* value_slot = current_source_value;
-    if (!effect || !value_slot || !images || !images->getPropertySet) return kOfxStatErrUnknown;
+    auto* scope = current_source;
+    if (!effect || !scope || !images || !images->getPropertySet) return kOfxStatErrUnknown;
     OfxPropertySetHandle actual = nullptr;
     if (images->getPropertySet(reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(effect)), &actual) != kOfxStatOK
-        || !actual || actual != set || current_effect != effect || current_source_value != value_slot)
+        || !actual || actual != set || current_effect != effect || current_source != scope)
         return kOfxStatErrUnknown;
     return kOfxStatOK;
 }
 bool property_write_allowed(OfxPropertySetHandle set, const char* key) {
-    if (private_property(set, key) || same(key, source_provider_flag) || same(key, source_path_property)) return false;
+    if (private_property(set, key) || same(key, source_provider_flag) || source_property(key)) return false;
     // This effect notification requests a later legal action; it is not a parameter value.
     if (in_render && !same(key, "OfxPropParamSetNeedsSyncing")) {
         ++property_write_attempts;
@@ -108,20 +122,28 @@ extern "C" std::int32_t copy_metal(void* source, void* destination, void* queue,
 
 OfxStatus get_int(OfxPropertySetHandle set, const char* key, int index, int* value) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
-    if (same(key, source_path_property))
+    if (source_property(key))
         return source_property_scope(set) == kOfxStatOK ? kOfxStatErrValue : kOfxStatErrUnknown;
     if (private_property(set, key)) {
         if (!value || index != 0) return kOfxStatErrBadIndex;
         if (same(key, copy_property)) return kOfxStatErrValue;
-        *value = same(key, source_provider_flag) ? (jianying_macos_source_path::module_supported() ? 1 : 0)
-            : same(key, adapter_flag) ? 1 : 0;
+        if (same(key, source_provider_flag)) {
+            const auto* status = jianying_macos_source_path::module_status_name();
+            *value = same(status, "ready") ? 1 : 0;
+            if (!*value) {
+                static std::once_flag once;
+                std::call_once(once, [status] { report_error("source_provider_disabled reason=%s", status); });
+            }
+        } else {
+            *value = same(key, adapter_flag) ? 1 : 0;
+        }
         return kOfxStatOK;
     }
     return properties->propGetInt(set, key, index, value);
 }
 OfxStatus get_pointer(OfxPropertySetHandle set, const char* key, int index, void** value) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
-    if (same(key, source_path_property))
+    if (source_property(key))
         return source_property_scope(set) == kOfxStatOK ? kOfxStatErrValue : kOfxStatErrUnknown;
     if (private_property(set, key)) {
         if (!value || index != 0) return kOfxStatErrBadIndex;
@@ -134,29 +156,35 @@ OfxStatus get_pointer(OfxPropertySetHandle set, const char* key, int index, void
 OfxStatus get_string(OfxPropertySetHandle set, const char* key, int index, const char** value) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
     if (private_property(set, key)) return kOfxStatErrValue;
-    if (!same(key, source_path_property)) return properties->propGetString(set, key, index, value);
+    if (!source_property(key)) return properties->propGetString(set, key, index, value);
     if (source_property_scope(set) != kOfxStatOK) return kOfxStatErrUnknown;
     if (!value) return kOfxStatErrValue;
     *value = nullptr;
     if (index != 0) return kOfxStatErrBadIndex;
+    auto& scope = *current_source;
+    if (same(key, source_status_property)) {
+        *value = scope.source_status;
+        return kOfxStatOK;
+    }
     const auto observation = jianying_macos_source_path::inspect_source(current_effect);
-    current_source_value->clear();
-    if (observation.status == jianying_macos_source_path::Status::Ready) *current_source_value = observation.source;
+    scope.source_status = jianying_macos_source_path::status_name(observation.status);
+    scope.source_value.clear();
+    if (observation.status == jianying_macos_source_path::Status::Ready) scope.source_value = observation.source;
     else if (!jianying_macos_source_path::is_pending(observation)) return kOfxStatErrUnknown;
-    *value = current_source_value->c_str();
+    *value = scope.source_value.c_str();
     return kOfxStatOK;
 }
 OfxStatus get_double(OfxPropertySetHandle set, const char* key, int index, double* value) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
     if (private_property(set, key)) return kOfxStatErrValue;
-    if (same(key, source_path_property))
+    if (source_property(key))
         return source_property_scope(set) == kOfxStatOK ? kOfxStatErrValue : kOfxStatErrUnknown;
     return properties->propGetDouble(set, key, index, value);
 }
 OfxStatus get_string_n(OfxPropertySetHandle set, const char* key, int count, const char** values) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
     if (private_property(set, key)) return kOfxStatErrValue;
-    if (same(key, source_path_property)) {
+    if (source_property(key)) {
         if (source_property_scope(set) != kOfxStatOK) return kOfxStatErrUnknown;
         return count == 1 ? get_string(set, key, 0, values) : kOfxStatErrBadIndex;
     }
@@ -166,28 +194,28 @@ OfxStatus get_string_n(OfxPropertySetHandle set, const char* key, int count, con
 OfxStatus get_double_n(OfxPropertySetHandle set, const char* key, int count, double* values) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
     if (private_property(set, key)) return kOfxStatErrValue;
-    if (same(key, source_path_property))
+    if (source_property(key))
         return source_property_scope(set) == kOfxStatOK ? kOfxStatErrValue : kOfxStatErrUnknown;
     if (!properties->propGetDoubleN) return kOfxStatErrMissingHostFeature;
     return properties->propGetDoubleN(set, key, count, values);
 }
 OfxStatus get_int_n(OfxPropertySetHandle set, const char* key, int count, int* values) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
-    if (same(key, source_path_property)) return get_int(set, key, 0, values);
+    if (source_property(key)) return get_int(set, key, 0, values);
     if (private_property(set, key)) return count == 1 ? get_int(set, key, 0, values) : kOfxStatErrBadIndex;
     if (!properties->propGetIntN) return kOfxStatErrMissingHostFeature;
     return properties->propGetIntN(set, key, count, values);
 }
 OfxStatus get_pointer_n(OfxPropertySetHandle set, const char* key, int count, void** values) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
-    if (same(key, source_path_property)) return get_pointer(set, key, 0, values);
+    if (source_property(key)) return get_pointer(set, key, 0, values);
     if (private_property(set, key)) return count == 1 ? get_pointer(set, key, 0, values) : kOfxStatErrBadIndex;
     if (!properties->propGetPointerN) return kOfxStatErrMissingHostFeature;
     return properties->propGetPointerN(set, key, count, values);
 }
 OfxStatus dimension(OfxPropertySetHandle set, const char* key, int* count) {
     if (same(key, source_provider_flag) && !private_property(set, key)) return kOfxStatErrUnknown;
-    if (same(key, source_path_property)) {
+    if (source_property(key)) {
         if (source_property_scope(set) != kOfxStatOK) return kOfxStatErrUnknown;
         if (!count) return kOfxStatErrValue;
         *count = 1;
@@ -506,6 +534,7 @@ extern "C" __attribute__((visibility("default"))) OfxPlugin* OfxGetPlugin(int in
         if (!std::filesystem::exists(path)) path = directory / "libgyroflow_ofx.dylib";
         void* library = dlopen(path.c_str(), RTLD_LOCAL | RTLD_NOW);
         if (!library) { report_error("load_inner_failed reason=%s", dlerror()); return; }
+        inner_log_warn = reinterpret_cast<InnerLogWarn>(dlsym(library, "gyroflow_ofx_log_warn_v1"));
         auto get = reinterpret_cast<OfxPlugin* (*)(int)>(dlsym(library, "OfxGetPlugin"));
         if (get) inner = get(0);
     });

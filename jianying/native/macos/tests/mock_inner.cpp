@@ -53,6 +53,30 @@ OfxStatus entry(const char* action, const void* raw_effect, OfxPropertySetHandle
             return kOfxStatFailed;
         return kOfxStatOK;
     }
+    if (!std::strcmp(action, "MockSourceStatus")) {
+        constexpr const char* status = "NiYienJianyingSourceStatus";
+        OfxPropertySetHandle props = nullptr;
+        const char* text = nullptr;
+        int dimension = 0, number = 0;
+        void* pointer = nullptr;
+        double real = 0;
+        if (images->getPropertySet(effect, &props) != kOfxStatOK
+            || properties->propGetString(host->host, status, 0, &text) != kOfxStatErrUnknown
+            || properties->propGetString(in, status, 0, &text) != kOfxStatErrUnknown
+            || properties->propGetDimension(props, status, &dimension) != kOfxStatOK || dimension != 1
+            || properties->propGetString(props, status, 0, &text) != kOfxStatOK || std::strcmp(text, "unqueried")
+            || properties->propGetString(props, status, 1, &text) != kOfxStatErrBadIndex
+            || properties->propGetStringN(props, status, 0, &text) != kOfxStatErrBadIndex
+            || properties->propGetInt(props, status, 0, &number) != kOfxStatErrValue
+            || properties->propGetDouble(props, status, 0, &real) != kOfxStatErrValue
+            || properties->propGetPointer(props, status, 0, &pointer) != kOfxStatErrValue
+            || properties->propSetString(props, status, 0, "forbidden") != kOfxStatErrUnsupported
+            || properties->propReset(props, status) != kOfxStatErrUnsupported
+            || properties->propGetString(props, "NiYienJianyingSourcePath", 0, &text) != kOfxStatErrUnknown
+            || properties->propGetStringN(props, status, 1, &text) != kOfxStatOK || std::strcmp(text, "module_unavailable"))
+            return kOfxStatFailed;
+        return kOfxStatOK;
+    }
     if (!std::strcmp(action, "MockVarargs")) {
         OfxParamSetHandle set = nullptr;
         images->getParamSet(effect, &set);

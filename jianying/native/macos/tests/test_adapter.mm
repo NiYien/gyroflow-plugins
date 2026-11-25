@@ -184,6 +184,7 @@ int main(int argc, char** argv) {
         const auto inner_path = std::filesystem::path(argv[1]).parent_path() / "libgyroflow_ofx.dylib";
         void* inner_library = dlopen(inner_path.c_str(), RTLD_NOW | RTLD_LOCAL);
         require(inner_library, "Mock inner loaded from same directory");
+        require(!dlsym(inner_library, "gyroflow_ofx_log_warn_v1"), "Mock inner intentionally omits the optional log bridge");
         auto render_calls = reinterpret_cast<unsigned (*)()>(dlsym(inner_library, "MockRenderCalls"));
         auto action_calls = reinterpret_cast<unsigned (*)()>(dlsym(inner_library, "MockActionCalls"));
         require(render_calls && action_calls, "Mock test counters");
@@ -223,6 +224,11 @@ int main(int argc, char** argv) {
         require(!std::memcmp(destination.contents, zero, sizeof(zero)), "Metal context no-op must not touch GPU destination");
         require(invoke("MockUnknownAction") == kOfxStatReplyYes && action_calls() == before_context_actions + 1,
                 "Unknown non-Metal action must still forward the original inner status");
+        Properties status_input;
+        const auto before_status_writes = property_writes;
+        require(invoke("MockSourceStatus", &status_input) == kOfxStatOK
+            && invoke("MockSourceStatus", &status_input) == kOfxStatOK
+            && property_writes == before_status_writes, "Source status is scoped to the current action and effect, and is read-only");
         require(invoke(kOfxActionDescribe) == kOfxStatOK, "Describe forwarding");
         const char* label = nullptr;
         require(get_string(handle(effect.props), kOfxPropLabel, 0, &label) == kOfxStatOK && std::string(label) == "Gyroflow", "Product display label");

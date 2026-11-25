@@ -191,6 +191,12 @@ int main() {
         }
 #ifdef __APPLE__
         using namespace jianying_macos_source_path;
+        for (auto status : {Status::MissingMessageCallback, Status::MissingImageCallback, Status::EmptySource, Status::ChangedDuringCopy}) {
+            require(is_pending({status, 0, {}}), "Transient macOS source state must allow bootstrap"); ++cases;
+        }
+        for (auto status : {Status::EffectTypeMismatch, Status::ModuleUnavailable}) {
+            require(!is_pending({status, 0, {}}), "Invalid macOS source layout must remain an error"); ++cases;
+        }
         require(inspect_source(nullptr).status == Status::NullEffect && inspect_source(reinterpret_cast<void*>(1)).status == Status::UnreadableEffect, "Native Mach boundary"); ++cases;
 #endif
 #ifdef _WIN32

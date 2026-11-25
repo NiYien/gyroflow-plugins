@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 namespace jianying_macos_source_path {
 using jianying_source_contract::Status;
@@ -64,73 +65,86 @@ inline Module inspect_module(std::uintptr_t base) {
 }
 struct HostModule {
     Module module;
-    Layout layout;
+    Layout layout{};
+    const char* status = "module_header_invalid";
 };
-inline std::optional<Layout> inspect_layout(const Module& module, const char* path) {
+inline const char* inspect_layout(const Module& module, const char* path, Layout& layout) {
     // Only inspect already-loaded host code. No private host function is called.
     void* handle = dlopen(path, RTLD_LAZY | RTLD_NOLOAD | RTLD_FIRST);
-    if (!handle) return std::nullopt;
+    if (!handle) return "dlopen_failed";
     const std::unique_ptr<void, decltype(&dlclose)> library(handle, dlclose);
     const Reader reader{mach_read};
-    const auto read_code = [&](const char* symbol, arm64::Code& code) {
+    const auto read_code = [&](const char* symbol, arm64::Code& code, const char* missing, const char* unreadable) -> const char* {
         auto* function = dlsym(handle, symbol);
+        if (!function) return missing;
         const auto address = reinterpret_cast<std::uintptr_t>(function);
-        return function && address % alignof(arm64::Instruction) == 0
-            && module.contains(address, sizeof(code), true) && reader.read(address, code.data(), sizeof(code));
+        if (address % alignof(arm64::Instruction) != 0 || !module.contains(address, sizeof(code), true)
+            || !reader.read(address, code.data(), sizeof(code))) return unreadable;
+        return nullptr;
     };
     arm64::Code source{}, image{}, message{};
-    if (!read_code("_ZN17TEPluginProcessor20fetchFrameFromEditorERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEx", source)
-        || !read_code("_ZN25TEOfxhImageEffectInstance8populateENSt3__18functionIFN8veplugin9FrameDataERKNS0_12basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEdddddEEE", image)
-        || !read_code("_ZN19TEOfxPluginInstance18setMessageCallbackERKNSt3__18functionIFbPKN8veplugin12MessageEventEEEE", message)) {
-        return std::nullopt;
+    if (const auto* error = read_code("_ZN17TEPluginProcessor20fetchFrameFromEditorERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEx",
+            source, "missing_fetch_symbol", "unreadable_fetch_code")) return error;
+    if (const auto* error = read_code("_ZN25TEOfxhImageEffectInstance8populateENSt3__18functionIFN8veplugin9FrameDataERKNS0_12basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEdddddEEE",
+            image, "missing_populate_symbol", "unreadable_populate_code")) return error;
+    if (const auto* error = read_code("_ZN19TEOfxPluginInstance18setMessageCallbackERKNSt3__18functionIFbPKN8veplugin12MessageEventEEEE",
+            message, "missing_message_symbol", "unreadable_message_code")) return error;
+    if (const auto discovered = arm64::discover(source, image, message)) {
+        layout = *discovered;
+        return "ready";
     }
-    return arm64::discover(source, image, message);
+    if (!arm64::source_member(source)) return "discover_source_failed";
+    if (!arm64::image_member(image)) return "discover_image_failed";
+    if (!arm64::message_member(message)) return "discover_message_failed";
+    return "discover_offset_collision";
+}
+inline bool is_host_path(const char* path) {
+    if (!path) return false;
+    const std::string_view name(path);
+    const auto slash = name.find_last_of('/');
+    return name.substr(slash == std::string_view::npos ? 0 : slash + 1) == "libcccreator.dylib";
 }
 inline std::shared_ptr<const HostModule> loaded_module(std::uintptr_t address) {
     Dl_info information{};
-    if (!dladdr(reinterpret_cast<const void*>(address), &information) || !information.dli_fname || !information.dli_fbase) return {};
-    const std::string path(information.dli_fname);
-    const auto slash = path.find_last_of('/');
-    if (path.substr(slash == std::string::npos ? 0 : slash + 1) != "libcccreator.dylib") return {};
+    if (!dladdr(reinterpret_cast<const void*>(address), &information)
+        || !is_host_path(information.dli_fname) || !information.dli_fbase) return {};
     const auto base = reinterpret_cast<std::uintptr_t>(information.dli_fbase);
     static std::mutex mutex;
     static std::map<std::uintptr_t, std::shared_ptr<const HostModule>> cache;
     std::lock_guard<std::mutex> lock(mutex);
     const auto found = cache.find(base);
     if (found != cache.end()) return found->second;
-    auto module = inspect_module(base);
-    if (!module.base) return {};
-    const auto layout = inspect_layout(module, information.dli_fname);
+    auto result = std::make_shared<HostModule>();
+    result->module = inspect_module(base);
+    if (result->module.base)
+        result->status = inspect_layout(result->module, information.dli_fname, result->layout);
     // Cache the result for this loaded image, including unsupported layouts.
-    std::shared_ptr<const HostModule> result;
-    if (layout) result = std::make_shared<const HostModule>(HostModule{std::move(module), *layout});
     cache.emplace(base, result);
     return result;
 }
+inline bool ready(const HostModule& host) { return std::string_view(host.status) == "ready"; }
 } // namespace detail
 inline bool is_pending(const Observation& observation) {
-    return observation.status == Status::MissingMessageCallback || observation.status == Status::EmptySource;
+    return observation.status == Status::MissingMessageCallback || observation.status == Status::MissingImageCallback
+        || observation.status == Status::EmptySource || observation.status == Status::ChangedDuringCopy;
 }
-inline bool module_supported() {
+inline const char* module_status_name() {
 #if defined(__arm64__) || defined(__aarch64__)
     try {
-        unsigned matches = 0;
-        bool supported = false;
+        const char* status = nullptr;
         for (std::uint32_t i = 0; i < _dyld_image_count(); ++i) {
-            const char* name = _dyld_get_image_name(i);
-            if (!name) continue;
-            const std::string path(name);
-            const auto slash = path.find_last_of('/');
-            if (path.substr(slash == std::string::npos ? 0 : slash + 1) != "libcccreator.dylib") continue;
-            ++matches;
-            supported = bool(detail::loaded_module(reinterpret_cast<std::uintptr_t>(_dyld_get_image_header(i))));
+            if (!detail::is_host_path(_dyld_get_image_name(i))) continue;
+            if (status) return "multiple_host_modules";
+            const auto host = detail::loaded_module(reinterpret_cast<std::uintptr_t>(_dyld_get_image_header(i)));
+            status = host ? host->status : "module_unavailable";
         }
-        return matches == 1 && supported;
-    } catch (...) { return false; }
+        return status ? status : "module_not_loaded";
+    } catch (...) { return "internal_failure"; }
 #else
-    return false;
+    return "unsupported_architecture";
 #endif
 }
+inline bool module_supported() { return std::string_view(module_status_name()) == "ready"; }
 inline Observation inspect_source(const void* effect) {
 #if defined(__arm64__) || defined(__aarch64__)
     try {
@@ -140,8 +154,11 @@ inline Observation inspect_source(const void* effect) {
         const auto address = reinterpret_cast<std::uintptr_t>(effect);
         if (!reader.at(address, 0, table)) return {Status::UnreadableEffect, 0, {}};
         const auto host = detail::loaded_module(table);
-        if (!host) return {Status::ModuleUnavailable, 0, {}};
-        return jianying_source_contract::inspect(address, host->module, reader, host->layout);
+        if (!host || !detail::ready(*host)) return {Status::ModuleUnavailable, 0, {}};
+        for (unsigned attempt = 1; ; ++attempt) {
+            auto observation = jianying_source_contract::inspect(address, host->module, reader, host->layout);
+            if (observation.status != Status::ChangedDuringCopy || attempt == 3) return observation;
+        }
     } catch (...) { return {Status::InternalFailure, 0, {}}; }
 #else
     (void)effect;

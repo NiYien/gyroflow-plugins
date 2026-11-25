@@ -1117,6 +1117,27 @@ define_params!(ParamHandler {
     pending: super::pending_host_values::PendingHostValues,
 });
 
+#[derive(Default)]
+struct JianyingDiagnostics {
+    had_bound_project: bool,
+    empty_passthrough_logged: bool,
+    binding_cleared_logged: bool,
+    invalid_fps_logged: bool,
+    last_source_error: Option<String>,
+    traced_render_frames: u8,
+    traced_identity_state: Option<(bool, bool, String)>,
+}
+
+impl JianyingDiagnostics {
+    fn observe_binding(&mut self, has_project: bool) {
+        if has_project {
+            self.had_bound_project = true;
+            self.empty_passthrough_logged = false;
+            self.binding_cleared_logged = false;
+        }
+    }
+}
+
 struct InstanceData {
     source_clip: ClipInstance,
     output_clip: ClipInstance,
@@ -1125,6 +1146,7 @@ struct InstanceData {
     jianying_protocol: super::jianying_protocol::Protocol,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     jianying_autoload: super::jianying_autoload::State,
+    jianying_diagnostics: JianyingDiagnostics,
     // Host-side manual-edit flags for each of the 5 paste-preservable params. These ride
     // across copy/paste, so they carry "B manually edited this" intent into A's instance.
     // No plugin-private shadow exists: by design, paste from B (where B did not manually
@@ -1229,10 +1251,58 @@ impl Drop for RenderInstanceGuard<'_> {
 }
 
 impl InstanceData {
+    fn jianying_autoload_stopped(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        { self.jianying_autoload.is_stopped() }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        { false }
+    }
+
+    fn warn_jianying_empty_passthrough(&mut self, effect: &ImageEffectHandle, action: &str, time: f64) {
+        if self.jianying_diagnostics.empty_passthrough_logged { return; }
+        self.jianying_diagnostics.empty_passthrough_logged = true;
+        let had_bound = self.jianying_diagnostics.had_bound_project;
+        let autoload_stopped = self.jianying_autoload_stopped();
+        let source_status = jianying_source_status(effect).unwrap_or_else(|| "unavailable".into());
+        log::warn!(target: "jianying_ofx",
+            "empty project passthrough action={action} instance={:p} time={time} had_bound={had_bound} autoload_stopped={autoload_stopped} source_status={source_status}", self);
+    }
+
+    fn trace_jianying_action(&mut self, effect: &ImageEffectHandle, action: &str, time: Option<f64>) {
+        if action == "Render" {
+            if self.jianying_diagnostics.traced_render_frames >= 5 { return; }
+            self.jianying_diagnostics.traced_render_frames += 1;
+        }
+        let source_status = jianying_source_status(effect).unwrap_or_else(|| "unavailable".into());
+        let project_path_len = time.map_or_else(
+            || self.params.project_path.get_value(),
+            |time| self.params.project_path.get_value_at_time(time),
+        ).ok().map(|path| path.len());
+        let autoload_stopped = self.jianying_autoload_stopped();
+        if action == "IsIdentity" {
+            let state = (project_path_len.is_some_and(|len| len > 0), autoload_stopped, source_status.clone());
+            if self.jianying_diagnostics.traced_identity_state.as_ref() == Some(&state) { return; }
+            self.jianying_diagnostics.traced_identity_state = Some(state);
+        }
+        let instance_id_len = self.params.instance_id.get_value().ok().map(|id| id.len());
+        let src_fps = self.source_clip.get_frame_rate();
+        let frame_range = self.source_clip.get_frame_range();
+        log::warn!(target: "jianying_ofx",
+            "lifecycle action={action} instance={:p} time={time:?} src_fps={src_fps:?} frame_range={frame_range:?} project_path_len={project_path_len:?} instance_id_len={instance_id_len:?} autoload_stopped={autoload_stopped} source_status={source_status}", self);
+    }
+
     fn prepare_jianying(&mut self, manager_cache: &ManagerCache) -> Result<()> {
         let previous_time = self.params.fields.render_time.replace(self.jianying_protocol.time);
         let result = (|| {
-            if self.params.project_path.get_value_at_time(self.jianying_protocol.time)?.is_empty() {
+            let has_project = !self.params.project_path.get_value_at_time(self.jianying_protocol.time)?.is_empty();
+            let is_mac_jianying = self.params.fields.is_mac_jianying;
+            if is_mac_jianying { self.jianying_diagnostics.observe_binding(has_project); }
+            if !has_project {
+                let diagnostics = &mut self.jianying_diagnostics;
+                if is_mac_jianying && diagnostics.had_bound_project && !diagnostics.binding_cleared_logged {
+                    diagnostics.binding_cleared_logged = true;
+                    log::warn!(target: "jianying_ofx", "binding cleared to empty instance={:p} time={}", self, self.jianying_protocol.time);
+                }
                 self.plugin.clear_stab(manager_cache);
                 self.plugin.update_loaded_state(&mut self.params, false);
                 for param in [Params::LoadedProject, Params::LoadedLens, Params::LoadedPreset] {
@@ -1240,8 +1310,18 @@ impl InstanceData {
                 }
                 return Ok(());
             }
-            let host_fps = self.source_clip.get_frame_rate()?;
-            if !host_fps.is_finite() || host_fps <= 0.0 { return Err(Error::InvalidValue); }
+            let host_fps = match self.source_clip.get_frame_rate() {
+                Ok(fps) if fps.is_finite() && fps > 0.0 => fps,
+                invalid => {
+                    if !is_mac_jianying { return Err(invalid.err().unwrap_or(Error::InvalidValue)); }
+                    if !self.jianying_diagnostics.invalid_fps_logged {
+                        self.jianying_diagnostics.invalid_fps_logged = true;
+                        log::warn!(target: "jianying_ofx", "prepare invalid source frame rate instance={:p} fps={invalid:?}", self);
+                    }
+                    return Err(Error::InvalidValue);
+                }
+            };
+            if is_mac_jianying { self.jianying_diagnostics.invalid_fps_logged = false; }
             self.params.fields.host_fps = host_fps;
             // The timeline dimensions are not known until the host supplies an image.
             // A project import does not need them; the first Render fills timeline_size.
@@ -1962,11 +2042,25 @@ struct JianyingProjectDiscovery {
     bootstrap: bool,
 }
 
+fn jianying_lifecycle_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GYROFLOW_JIANYING_TRACE_LIFECYCLE").as_deref() == Ok("1"))
+}
+
+fn jianying_source_status(effect: &ImageEffectHandle) -> Option<String> {
+    let properties: EffectInstance = effect.properties().ok()?;
+    RawGetter::get_at(&properties, c"NiYienJianyingSourceStatus".as_ptr(), 0).ok()
+}
+
 fn discover_jianying_project(context: &PluginContext, effect: &mut ImageEffectHandle) -> Result<JianyingProjectDiscovery> {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         #[cfg(target_os = "macos")]
-        if !jianying_macos::source_provider_enabled(context) { return Ok(Default::default()); }
+        if !jianying_macos::source_provider_enabled(context) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| log::warn!(target: "jianying_ofx", "source provider unavailable; see wrapper diagnostics"));
+            return Ok(Default::default());
+        }
         #[cfg(target_os = "windows")]
         let _ = context;
         {
@@ -1982,10 +2076,30 @@ fn discover_jianying_project(context: &PluginContext, effect: &mut ImageEffectHa
         let source: Result<String> = RawGetter::get_at(&properties, c"NiYienJianyingSourcePath".as_ptr(), 0);
         let mut instance_guard = effect.get_instance_data::<InstanceData>()?;
         let instance = &mut *instance_guard;
-        // Only the provider's successful empty response represents a pending source.
-        let bootstrap = cfg!(target_os = "macos") && matches!(&source, Ok(path) if path.is_empty())
+        if cfg!(target_os = "macos") {
+            if instance.jianying_autoload.is_stopped() { return Ok(Default::default()); }
+            if let Err(error) = &source {
+                let status = jianying_source_status(effect).unwrap_or_else(|| "unavailable".into());
+                if instance.jianying_diagnostics.last_source_error.as_deref() != Some(&status) {
+                    log::warn!(target: "jianying_ofx", "source path unavailable instance={:p} source_status={status} error={error:?}", instance);
+                    instance.jianying_diagnostics.last_source_error = Some(status);
+                }
+                return Ok(Default::default());
+            }
+        }
+        let input = source.as_deref().unwrap_or_default();
+        let source_pending = cfg!(target_os = "macos") && input.is_empty()
             && instance.jianying_autoload.needs_source_bootstrap();
-        let project = instance.jianying_autoload.candidate(source.as_deref().unwrap_or_default()).map(str::to_owned);
+        let lookup = instance.jianying_autoload.lookup(input);
+        let project = lookup.project.map(str::to_owned);
+        let bootstrap = source_pending || lookup.retry_pending;
+        if cfg!(target_os = "macos") {
+            if let Some(failure) = lookup.first_failure {
+                let path = filesystem::url_to_path(input);
+                let name = std::path::Path::new(&path).file_name().unwrap_or_default();
+                log::warn!(target: "jianying_ofx", "autoload resolve failed instance={:p} reason={} source={name:?}", instance, failure.name());
+            }
+        }
         return Ok(JianyingProjectDiscovery { project, bootstrap });
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -2283,6 +2397,7 @@ impl Execute for GyroflowPlugin {
         use Action::*;
         let is_jianying = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.lemon.lvpro");
         let is_mac_jianying = jianying_macos::enabled(_plugin_context);
+        let trace_jianying = is_mac_jianying && jianying_lifecycle_trace_enabled();
 
         if matches!(action, Unload) { update_notice::shutdown(); }
         if let InstanceChanged(ref mut effect, _) | GetClipPreferences(ref mut effect, _) = *action {
@@ -2310,15 +2425,21 @@ impl Execute for GyroflowPlugin {
                 let is_jianying = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.lemon.lvpro");
                 // Jianying can skip Render entirely for an unbound identity. Its next
                 // non-identity process sends a legal End before Render, where binding is adopted.
-                if is_jianying {
+                let should_bootstrap = if is_jianying {
                     let discovery = discover_jianying_project(_plugin_context, effect)?;
-                    if discovery.project.is_some() || discovery.bootstrap { return REPLY_DEFAULT; }
-                }
+                    discovery.project.is_some() || discovery.bootstrap
+                } else { false };
+                if should_bootstrap && !trace_jianying { return REPLY_DEFAULT; }
                 let mut instance_data_guard = effect.get_instance_data::<InstanceData>()?;
                 let instance_data = &mut *instance_data_guard;
                 if is_jianying {
+                    if trace_jianying { instance_data.trace_jianying_action(effect, "IsIdentity", in_args.get_time().ok()); }
+                    if should_bootstrap { return REPLY_DEFAULT; }
                     let time = in_args.get_time()?;
-                    if instance_data.params.project_path.get_value_at_time(time)?.is_empty() {
+                    let has_project = !instance_data.params.project_path.get_value_at_time(time)?.is_empty();
+                    if is_mac_jianying { instance_data.jianying_diagnostics.observe_binding(has_project); }
+                    if !has_project {
+                        if is_mac_jianying { instance_data.warn_jianying_empty_passthrough(effect, "IsIdentity", time); }
                         out_args.set_name(&image_effect_simple_source_clip_name())?;
                         out_args.set_time(time)?;
                         return OK;
@@ -2409,6 +2530,7 @@ impl Execute for GyroflowPlugin {
                 let time = in_args.get_time()?;
                 let mut instance_data_guard = RenderInstanceGuard(effect.get_instance_data::<InstanceData>()?);
                 let instance_data = &mut *instance_data_guard.0;
+                if trace_jianying { instance_data.trace_jianying_action(effect, "Render", Some(time)); }
                 let is_jianying = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.lemon.lvpro");
                 if is_jianying {
                     let host_fps = instance_data.source_clip.get_frame_rate()?;
@@ -2615,7 +2737,10 @@ impl Execute for GyroflowPlugin {
 
                 if is_mac_jianying {
                     jianying_macos::image_layout(&output_image)?;
-                    if instance_data.params.project_path.get_value_at_time(time)?.is_empty() {
+                    let has_project = !instance_data.params.project_path.get_value_at_time(time)?.is_empty();
+                    instance_data.jianying_diagnostics.observe_binding(has_project);
+                    if !has_project {
+                        instance_data.warn_jianying_empty_passthrough(effect, "Render", time);
                         let source_image = instance_data.source_clip.get_image(time)?;
                         return jianying_macos::copy_images(_plugin_context, &source_image, &output_image,
                             mac_queue.ok_or(Error::InvalidValue)?);
@@ -3247,6 +3372,7 @@ impl Execute for GyroflowPlugin {
                     jianying_protocol: if is_jianying { super::jianying_protocol::Protocol::new(&param_set)? } else { Default::default() },
                     #[cfg(any(target_os = "windows", target_os = "macos"))]
                     jianying_autoload: Default::default(),
+                    jianying_diagnostics: Default::default(),
                     source_clip,
                     output_clip,
                     supports_output_size: true,
@@ -3509,6 +3635,11 @@ impl Execute for GyroflowPlugin {
                     self.commit_jianying(_plugin_context, effect, None, !is_mac_jianying)?;
                 }
                 let _ = refresh_plugin_update_notice(effect, _plugin_context);
+                if trace_jianying {
+                    if let Ok(mut instance) = effect.get_instance_data::<InstanceData>() {
+                        instance.trace_jianying_action(effect, "CreateInstance", None);
+                    }
+                }
 
                 OK
             }
@@ -3530,12 +3661,26 @@ impl Execute for GyroflowPlugin {
             EndInstanceChanged(ref mut effect, _) => {
                 if !is_jianying { return REPLY_DEFAULT; }
                 let plan = effect.get_instance_data::<InstanceData>()?.jianying_protocol.end()?;
-                if let Some(plan) = plan { self.commit_jianying(_plugin_context, effect, Some(plan), true) } else { OK }
+                let result = if let Some(plan) = plan { self.commit_jianying(_plugin_context, effect, Some(plan), true) } else { OK };
+                if trace_jianying {
+                    if let Ok(mut instance) = effect.get_instance_data::<InstanceData>() {
+                        let time = instance.jianying_protocol.time;
+                        instance.trace_jianying_action(effect, "EndInstanceChanged", Some(time));
+                    }
+                }
+                result
             }
             SyncPrivateData(ref mut effect) => {
                 if !is_jianying { return REPLY_DEFAULT; }
                 if effect.get_instance_data::<InstanceData>()?.jianying_protocol.committing { return OK; }
-                self.commit_jianying(_plugin_context, effect, None, true)
+                let result = self.commit_jianying(_plugin_context, effect, None, true);
+                if trace_jianying {
+                    if let Ok(mut instance) = effect.get_instance_data::<InstanceData>() {
+                        let time = instance.jianying_protocol.time;
+                        instance.trace_jianying_action(effect, "SyncPrivateData", Some(time));
+                    }
+                }
+                result
             }
 
             GetRegionOfDefinition(ref mut effect, ref in_args, ref mut out_args) => {

@@ -2,37 +2,137 @@
 
 use gyroflow_plugin_base::{filesystem, serde_json};
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::{Path, PathBuf}, time::UNIX_EPOCH};
+use std::{collections::{HashMap, hash_map::Entry}, fs, io, path::{Path, PathBuf}, time::UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResolveFailure {
+    NotAbsolute,
+    InputNotFound,
+    InputNotFile,
+    InputIoError,
+    AgencyReadError,
+    AgencyInvalidJson,
+    AgencyVerifyMismatch,
+    AgencyTargetMismatch,
+    AgencySourceMissing,
+    AgencyMetadataMismatch,
+    ProjectNotFound,
+    ProjectReadError,
+    ProjectInvalidJson,
+    #[cfg(target_os = "windows")]
+    SharedLookupMiss,
+}
+
+impl ResolveFailure {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::NotAbsolute => "not_absolute",
+            Self::InputNotFound => "input_not_found",
+            Self::InputNotFile => "input_not_file",
+            Self::InputIoError => "input_io_error",
+            Self::AgencyReadError => "agency_read_error",
+            Self::AgencyInvalidJson => "agency_invalid_json",
+            Self::AgencyVerifyMismatch => "agency_verify_mismatch",
+            Self::AgencyTargetMismatch => "agency_target_mismatch",
+            Self::AgencySourceMissing => "agency_source_missing",
+            Self::AgencyMetadataMismatch => "agency_metadata_mismatch",
+            Self::ProjectNotFound => "project_not_found",
+            Self::ProjectReadError => "project_read_error",
+            Self::ProjectInvalidJson => "project_invalid_json",
+            #[cfg(target_os = "windows")]
+            Self::SharedLookupMiss => "shared_lookup_miss",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ResolveError {
+    Definitive(ResolveFailure),
+    Transient(ResolveFailure),
+}
+
+impl From<ResolveFailure> for ResolveError {
+    fn from(failure: ResolveFailure) -> Self { Self::Definitive(failure) }
+}
+
+fn io_failure(error: io::Error, missing: ResolveFailure, failed: ResolveFailure) -> ResolveError {
+    if error.kind() == io::ErrorKind::NotFound { missing.into() }
+    else { ResolveError::Transient(failed) }
+}
+
+pub(crate) struct Lookup<'a> {
+    pub(crate) project: Option<&'a str>,
+    pub(crate) first_failure: Option<ResolveFailure>,
+    pub(crate) retry_pending: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct State {
     stopped: bool,
     candidates: HashMap<String, Option<String>>,
+    transient_attempts: HashMap<String, u8>,
 }
 
 impl State {
-    pub(crate) fn candidate(&mut self, input: &str) -> Option<&str> {
-        if self.stopped || input.is_empty() { return None; }
-        self.candidates.entry(input.to_owned()).or_insert_with(|| resolve(input)).as_deref()
+    #[cfg(test)]
+    fn candidate(&mut self, input: &str) -> Option<&str> {
+        self.lookup(input).project
+    }
+
+    pub(crate) fn lookup(&mut self, input: &str) -> Lookup<'_> {
+        self.lookup_with(input, resolve)
+    }
+
+    fn lookup_with(&mut self, input: &str, resolve: impl FnOnce(&str) -> Result<String, ResolveError>) -> Lookup<'_> {
+        const MAX_RETRIES: u8 = 3;
+        let mut result = Lookup { project: None, first_failure: None, retry_pending: false };
+        if self.stopped || input.is_empty() { return result; }
+
+        match self.candidates.entry(input.to_owned()) {
+            Entry::Occupied(entry) => result.project = entry.into_mut().as_deref(),
+            Entry::Vacant(entry) => match resolve(input) {
+                Ok(project) => {
+                    self.transient_attempts.remove(input);
+                    result.project = entry.insert(Some(project)).as_deref();
+                }
+                Err(ResolveError::Transient(failure)) if cfg!(target_os = "macos") => {
+                    let attempts = self.transient_attempts.entry(input.to_owned()).or_default();
+                    if *attempts == 0 { result.first_failure = Some(failure); }
+                    if *attempts < MAX_RETRIES {
+                        *attempts += 1;
+                        result.retry_pending = true;
+                    } else {
+                        self.transient_attempts.remove(input);
+                        entry.insert(None);
+                    }
+                }
+                Err(ResolveError::Definitive(failure) | ResolveError::Transient(failure)) => {
+                    if self.transient_attempts.remove(input).is_none() {
+                        result.first_failure = Some(failure);
+                    }
+                    entry.insert(None);
+                }
+            },
+        }
+        result
     }
 
     pub(crate) fn needs_source_bootstrap(&self) -> bool {
         !self.stopped && self.candidates.is_empty()
     }
 
+    pub(crate) fn is_stopped(&self) -> bool { self.stopped }
+
     pub(crate) fn stop(&mut self) {
         self.stopped = true;
         self.candidates.clear();
+        self.transient_attempts.clear();
     }
 }
 
 fn local_path(value: &str) -> Option<PathBuf> {
     let path = PathBuf::from(filesystem::url_to_path(value));
     path.is_absolute().then_some(path)
-}
-
-fn same_path(left: &Path, right: &Path) -> Option<bool> {
-    Some(fs::canonicalize(left).ok()? == fs::canonicalize(right).ok()?)
 }
 
 fn canonical_json(mut value: Value) -> Option<Vec<u8>> {
@@ -64,40 +164,61 @@ fn md5_hex(bytes: &[u8]) -> Option<String> {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn md5_hex(_bytes: &[u8]) -> Option<String> { None }
 
-fn metadata_matches(metadata: &fs::Metadata, sidecar: &Value, size: &str, modified: &str) -> Option<bool> {
-    Some(metadata.is_file()
-        && metadata.len() == sidecar.get(size)?.as_u64()?
-        && metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs() == sidecar.get(modified)?.as_u64()?)
+fn metadata_matches(metadata: &fs::Metadata, sidecar: &Value, size: &str, modified: &str) -> Result<bool, ResolveError> {
+    if !metadata.is_file() || Some(metadata.len()) != sidecar.get(size).and_then(Value::as_u64) {
+        return Ok(false);
+    }
+    let modified_time = metadata.modified()
+        .map_err(|error| io_failure(error, ResolveFailure::AgencyMetadataMismatch, ResolveFailure::AgencyMetadataMismatch))?;
+    Ok(modified_time.duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_secs())
+        .is_some_and(|seconds| Some(seconds) == sidecar.get(modified).and_then(Value::as_u64)))
 }
 
-fn resolve(input: &str) -> Option<String> {
-    let input_path = local_path(input)?;
-    let input_metadata = fs::metadata(&input_path).ok()?;
-    if !input_metadata.is_file() { return None; }
+fn resolve(input: &str) -> Result<String, ResolveError> {
+    use ResolveFailure::*;
+    let input_path = local_path(input).ok_or(NotAbsolute)?;
+    let input_metadata = fs::metadata(&input_path).map_err(|error| io_failure(error, InputNotFound, InputIoError))?;
+    if !input_metadata.is_file() { return Err(InputNotFile.into()); }
     let agency_path = input_path.with_extension("agency");
-    let source = if agency_path.try_exists().ok()? {
-        let sidecar: Value = serde_json::from_slice(&fs::read(&agency_path).ok()?).ok()?;
-        let data = sidecar.get("data")?;
-        data.as_object()?;
-        if md5_hex(&canonical_json(data.clone())?)? != sidecar.get("verify")?.as_str()? { return None; }
-        let target = agency_path.parent()?.join(filesystem::url_to_path(data.get("target_path")?.as_str()?));
-        if !same_path(&target, &input_path)? { return None; }
-        let source = local_path(data.get("source_path")?.as_str()?)?;
-        let source_metadata = fs::metadata(&source).ok()?;
-        if !metadata_matches(&source_metadata, &sidecar, "source_size", "source_modifyTime")?
-            || !metadata_matches(&input_metadata, &sidecar, "target_size", "target_modifyTime")? {
-            return None;
+    let source = match fs::metadata(&agency_path) {
+        Ok(metadata) if metadata.is_file() => {
+            let bytes = fs::read(&agency_path).map_err(|error| io_failure(error, AgencyReadError, AgencyReadError))?;
+            let sidecar: Value = serde_json::from_slice(&bytes).map_err(|_| AgencyInvalidJson)?;
+            let data = sidecar.get("data").filter(|data| data.is_object()).ok_or(AgencyInvalidJson)?;
+            let digest = canonical_json(data.clone()).and_then(|data| md5_hex(&data)).ok_or(AgencyVerifyMismatch)?;
+            if Some(digest.as_str()) != sidecar.get("verify").and_then(Value::as_str) {
+                return Err(AgencyVerifyMismatch.into());
+            }
+            let target = data.get("target_path").and_then(Value::as_str).ok_or(AgencyTargetMismatch)?;
+            let target = agency_path.parent().ok_or(AgencyTargetMismatch)?.join(filesystem::url_to_path(target));
+            let canonicalize = |path: &Path| {
+                fs::canonicalize(path).map_err(|error| io_failure(error, AgencyTargetMismatch, AgencyTargetMismatch))
+            };
+            if canonicalize(&target)? != canonicalize(&input_path)? { return Err(AgencyTargetMismatch.into()); }
+            let source = data.get("source_path").and_then(Value::as_str).and_then(local_path).ok_or(AgencySourceMissing)?;
+            let source_metadata = fs::metadata(&source).map_err(|error| io_failure(error, AgencySourceMissing, AgencyMetadataMismatch))?;
+            if !metadata_matches(&source_metadata, &sidecar, "source_size", "source_modifyTime")?
+                || !metadata_matches(&input_metadata, &sidecar, "target_size", "target_modifyTime")? {
+                return Err(AgencyMetadataMismatch.into());
+            }
+            source
         }
-        source
-    } else {
-        input_path
+        Ok(_) => return Err(AgencyReadError.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => input_path,
+        Err(error) => return Err(io_failure(error, AgencyReadError, AgencyReadError)),
     };
     let project_path = source.with_extension("gyroflow");
-    let project: Value = serde_json::from_slice(&fs::read(&project_path).ok()?).ok()?;
-    project.as_object()?;
-    // Use the shared OFX lookup after validating the exact-named sidecar. Its saved
-    // media path may refer to an old location after the video and project were copied.
-    gyroflow_plugin_base::GyroflowPluginBase::get_project_path(source.to_str()?)
+    let metadata = fs::metadata(&project_path).map_err(|error| io_failure(error, ProjectNotFound, ProjectReadError))?;
+    if !metadata.is_file() { return Err(ProjectReadError.into()); }
+    let bytes = fs::read(&project_path).map_err(|error| io_failure(error, ProjectNotFound, ProjectReadError))?;
+    let project: Value = serde_json::from_slice(&bytes).map_err(|_| ProjectInvalidJson)?;
+    if !project.is_object() { return Err(ProjectInvalidJson.into()); }
+    // On macOS only the validated exact path is eligible, even if it disappears after the read.
+    #[cfg(target_os = "macos")]
+    return Ok(project_path.to_string_lossy().into_owned());
+    #[cfg(target_os = "windows")]
+    gyroflow_plugin_base::GyroflowPluginBase::get_project_path(source.to_str().ok_or(SharedLookupMiss)?)
+        .ok_or(SharedLookupMiss.into())
 }
 
 #[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
@@ -211,6 +332,44 @@ mod tests {
         state.stop();
         assert!(state.candidate(second.to_str().unwrap()).is_none());
         assert!(state.candidates.is_empty());
+    }
+
+    #[test]
+    fn jianying_autoload_reports_definitive_missing_project_once() {
+        let folder = fixture("missing-project");
+        let source = folder.join("clip.mp4");
+        fs::write(&source, b"source").unwrap();
+        let input = source.to_str().unwrap();
+        let mut state = State::default();
+        let missing = state.lookup(input);
+        assert_eq!(missing.first_failure, Some(ResolveFailure::ProjectNotFound));
+        assert!(!missing.retry_pending && missing.project.is_none());
+        project_for(&source, input);
+        let cached = state.lookup(input);
+        assert!(cached.first_failure.is_none() && cached.project.is_none() && !cached.retry_pending);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn jianying_autoload_retries_transient_io_until_success_or_limit() {
+        let permission_denied = |_: &str| Err(io_failure(io::ErrorKind::PermissionDenied.into(),
+            ResolveFailure::ProjectNotFound, ResolveFailure::ProjectReadError));
+        let mut state = State::default();
+        let first = state.lookup_with("/retry.mp4", permission_denied);
+        assert_eq!(first.first_failure, Some(ResolveFailure::ProjectReadError));
+        assert!(first.retry_pending && first.project.is_none());
+        let recovered = state.lookup_with("/retry.mp4", |_| Ok("/retry.gyroflow".into()));
+        assert_eq!(recovered.project, Some("/retry.gyroflow"));
+        assert!(recovered.first_failure.is_none() && !recovered.retry_pending);
+
+        for attempt in 0..4 {
+            let result = state.lookup_with("/unavailable.mp4", permission_denied);
+            assert_eq!(result.retry_pending, attempt < 3);
+            assert_eq!(result.first_failure.is_some(), attempt == 0);
+            assert!(result.project.is_none());
+        }
+        let cached = state.lookup_with("/unavailable.mp4", |_| panic!("transient budget was exhausted"));
+        assert!(cached.project.is_none() && cached.first_failure.is_none() && !cached.retry_pending);
     }
 
     #[test]

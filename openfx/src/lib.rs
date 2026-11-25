@@ -26,4 +26,16 @@ pub extern "C" fn gyroflow_ofx_core_capabilities_v1() -> i32 {
     gyroflow_plugin_base::KernelParamsFlags::all().bits()
 }
 
+/// Forward a warning from the macOS Jianying wrapper to the existing plugin logger.
+///
+/// # Safety
+/// A non-null message must point to a valid, NUL-terminated string for this call.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gyroflow_ofx_log_warn_v1(message: *const std::ffi::c_char) {
+    if message.is_null() { return; }
+    let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+    log::warn!(target: "jianying_ofx", "wrapper: {text}");
+}
+
 register_modules!(gyroflow);
