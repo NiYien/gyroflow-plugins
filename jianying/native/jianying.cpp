@@ -26,7 +26,20 @@ static const OfxImageEffectSuiteV1* image;
 static const OfxImageEffectOpenGLRenderSuiteV1* gpu_suite;
 static OfxImageEffectSuiteV1 image_proxy;
 static OfxPropertySuiteV1 property_proxy;
+static std::mutex host_mutex;
 static thread_local const void* frame_instance;
+
+struct FrameInstanceScope {
+    const void* previous;
+    explicit FrameInstanceScope(const void* current) noexcept : previous(frame_instance) {
+        frame_instance = current;
+    }
+    ~FrameInstanceScope() noexcept {
+        frame_instance = previous;
+    }
+    FrameInstanceScope(const FrameInstanceScope&) = delete;
+    FrameInstanceScope& operator=(const FrameInstanceScope&) = delete;
+};
 
 struct CpuBuffers {std::vector<unsigned char> source,output;};
 static thread_local CpuBuffers cached_cpu_buffers;
@@ -162,6 +175,7 @@ static OfxStatus get_pointer(OfxPropertySetHandle p,const char* key,int index,vo
 static void set_host(OfxHost* h) {
     if (!h || !inner) return;
     try {
+        std::lock_guard<std::mutex> guard(host_mutex);
         host = h;
         prop = static_cast<const OfxPropertySuiteV1*>(h->fetchSuite(h->host, kOfxPropertySuite, 1));
         param = static_cast<const OfxParameterSuiteV1*>(h->fetchSuite(h->host, kOfxParameterSuite, 1));
@@ -232,7 +246,7 @@ static OfxStatus entry(const char* action, const void* handle, OfxPropertySetHan
     if (!action || !inner || !image || !prop || !param) return kOfxStatErrMissingHostFeature;
     try {
         auto effect = reinterpret_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
-        frame_instance = handle;
+        FrameInstanceScope frame_scope(handle);
         if(!std::strcmp(action,"OfxActionOpenGLContextAttached") || !std::strcmp(action,"OfxActionOpenGLContextDetached") || !std::strcmp(action,"kOfxActionOpenGLContextDetached")) return kOfxStatOK;
         bool render = !std::strcmp(action,kOfxImageEffectActionRender);
         int host_gl=0;

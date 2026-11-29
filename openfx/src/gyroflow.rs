@@ -230,7 +230,10 @@ pub fn frame_from_timetype(time: TimeType) -> f64 {
     match time {
         TimeType::Frame(x) => x,
         TimeType::FrameOrMicrosecond((Some(x), _)) => x,
-        _ => panic!("Shouldn't happen"),
+        _ => {
+            log::error!("Unexpected TimeType in frame_from_timetype: {time:?}");
+            0.0
+        }
     }
 }
 
@@ -256,28 +259,43 @@ fn prepare_jianying_gpu(stab: &StabilizationManager, buffers: &Buffers) -> Resul
         log::error!(target: "jianying_ofx", "Jianying requires WGPU; remove NO_WGPU from the host environment");
         return Err(Error::InvalidValue);
     }
-    let mut stabilization = stab.stabilization.write();
-    if stabilization.initialized_backend.get_hash() != stabilization.get_current_checksum(buffers)
-        || stabilization.pending_device_change.is_some() {
+    static JIANYING_WGPU_DEVICE: std::sync::OnceLock<Option<(Vec<String>, usize)>> = std::sync::OnceLock::new();
+    let cached = JIANYING_WGPU_DEVICE.get_or_init(|| {
         // Select through the existing device API without probing OpenCL or changing host environment.
         let devices = prepare_processing_device_infos(wgpu::WgpuWrapper::list_devices());
-        let Some((device, _)) = select_processing_device(&devices, "", "") else {
-            log::error!(target: "jianying_ofx", "No hardware WGPU adapter is available for Jianying");
-            return Err(Error::InvalidValue);
-        };
-        *GPU_LIST.write() = devices.iter().map(|device| device.list_name.clone()).collect();
-        static LOGGED_DEVICE: std::sync::Once = std::sync::Once::new();
-        LOGGED_DEVICE.call_once(|| {
-            log::info!(
-                target: "jianying_ofx",
-                "Selected WGPU device: list_name={} vendor={} type={:?} raw_index={}",
-                device.list_name,
-                device.vendor,
-                device.device_type,
-                device.raw_index
-            );
-        });
-        stabilization.set_device(device.raw_index as isize);
+        let (device, _) = select_processing_device(&devices, "", "")?;
+        let list_names: Vec<String> = devices.iter().map(|d| d.list_name.clone()).collect();
+        *GPU_LIST.write() = list_names.clone();
+        log::info!(
+            target: "jianying_ofx",
+            "Selected WGPU device: list_name={} vendor={} type={:?} raw_index={}",
+            device.list_name,
+            device.vendor,
+            device.device_type,
+            device.raw_index
+        );
+        Some((list_names, device.raw_index))
+    });
+    let Some((list_names, raw_index)) = cached.as_ref() else {
+        log::error!(target: "jianying_ofx", "No hardware WGPU adapter is available for Jianying");
+        return Err(Error::InvalidValue);
+    };
+    {
+        let stabilization = stab.stabilization.read();
+        if stabilization.initialized_backend.get_hash() == stabilization.get_current_checksum(buffers)
+            && stabilization.pending_device_change.is_none()
+        {
+            return Ok(());
+        }
+    }
+    if *GPU_LIST.read() != *list_names {
+        *GPU_LIST.write() = list_names.clone();
+    }
+    let mut stabilization = stab.stabilization.write();
+    if stabilization.initialized_backend.get_hash() != stabilization.get_current_checksum(buffers)
+        || stabilization.pending_device_change.is_some()
+    {
+        stabilization.set_device(*raw_index as isize);
     }
     Ok(())
 }
@@ -714,7 +732,50 @@ pub(crate) fn passthrough_copy_source_to_output(buffers: &mut Buffers, _host_str
         #[cfg(target_os = "windows")]
         (BufferSource::DirectX11 { texture: src, device: src_device, device_context: src_context },
          BufferSource::DirectX11 { texture: dst, device: dst_device, device_context: dst_context }) => {
-            use windows::{core::Interface, Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D}};
+            use windows::{
+                core::Interface,
+                Win32::Graphics::Direct3D11::{
+                    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+                },
+            };
+            struct D3D11PassthroughGuard {
+                multithread: Option<ID3D11Multithread>,
+                _lock: std::sync::MutexGuard<'static, ()>,
+            }
+            impl D3D11PassthroughGuard {
+                unsafe fn enter(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Self {
+                    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+                    let lock = LOCK
+                        .get_or_init(|| std::sync::Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let multithread = context
+                        .cast::<ID3D11Multithread>()
+                        .or_else(|_| device.cast::<ID3D11Multithread>())
+                        .ok();
+                    if let Some(ref mt) = multithread {
+                        unsafe {
+                            if !mt.GetMultithreadProtected().as_bool() {
+                                let _ = mt.SetMultithreadProtected(true);
+                            }
+                            mt.Enter();
+                        }
+                    }
+                    Self {
+                        multithread,
+                        _lock: lock,
+                    }
+                }
+            }
+            impl Drop for D3D11PassthroughGuard {
+                fn drop(&mut self) {
+                    if let Some(ref mt) = self.multithread {
+                        unsafe {
+                            mt.Leave();
+                        }
+                    }
+                }
+            }
             if src_device != dst_device || src_context != dst_context {
                 return Err("DirectX11 passthrough requires one device and context");
             }
@@ -724,7 +785,10 @@ pub(crate) fn passthrough_copy_source_to_output(buffers: &mut Buffers, _host_str
                 let source = ID3D11Texture2D::from_raw_borrowed(src).ok_or("missing DirectX11 source")?;
                 let output = ID3D11Texture2D::from_raw_borrowed(dst).ok_or("missing DirectX11 output")?;
                 let fence = wgpu_interop_directx::DirectX11Fence::new(device).map_err(|_| "DirectX11 passthrough fence creation failed")?;
-                context.CopyResource(output, source);
+                {
+                    let _guard = D3D11PassthroughGuard::enter(device, context);
+                    context.CopyResource(output, source);
+                }
                 fence.synchronize(context).map_err(|_| "DirectX11 passthrough synchronization failed")?;
             }
             Ok(())
@@ -1230,12 +1294,18 @@ struct InstanceData {
     host_input_sizing_stretch_warned: bool,
 }
 
-struct RenderInstanceGuard<'a>(ofx::InstanceDataGuard<'a, InstanceData>);
+struct RenderInstanceGuard<'a, 'b> {
+    guard: ofx::InstanceDataGuard<'a, InstanceData>,
+    pending_out: Option<&'b mut bool>,
+}
 
-impl Drop for RenderInstanceGuard<'_> {
+impl Drop for RenderInstanceGuard<'_, '_> {
     fn drop(&mut self) {
+        if let Some(pending_out) = self.pending_out.as_mut() {
+            **pending_out = !self.guard.params.fields.pending.is_empty();
+        }
         // Buffered writes belong to locked render preparation, not GPU processing.
-        self.0.params.fields.buffer_host_writes = false;
+        self.guard.params.fields.buffer_host_writes = false;
     }
 }
 
@@ -1708,7 +1778,10 @@ impl InstanceData {
                 }
                 // Mark this write as plugin-initiated.
                 self.expected_internal_project_path = Some(new_path.clone());
-                self.params.set_string(Params::ProjectPath, &new_path).unwrap(); // TODO: unwrap
+                self.params.set_string(Params::ProjectPath, &new_path).map_err(|e| {
+                    log::error!("Failed to update ProjectPath: {e:?}");
+                    Error::InvalidAction
+                })?;
                 return Ok(current_file.project_path.is_none());
             }
         }
@@ -2402,6 +2475,7 @@ impl Execute for GyroflowPlugin {
                 // Read-only discovery must still request Sync when an unbound Metal copy returns early.
                 let autoload_pending = is_mac_jianying && discover_jianying_project(_plugin_context, effect)?.project.is_some();
                 let mac_queue = if is_mac_jianying { Some(jianying_macos::render_queue(in_args)?) } else { None };
+                let mut jianying_pending = false;
                 let result = (|| -> Result<Int> {
                 let _time = std::time::Instant::now();
 
@@ -2418,9 +2492,11 @@ impl Execute for GyroflowPlugin {
                 let _host_stream_scope = gyroflow_plugin_base::cuda_native::HostStreamGuard::new(host_cuda_stream);
 
                 let time = in_args.get_time()?;
-                let mut instance_data_guard = RenderInstanceGuard(effect.get_instance_data::<InstanceData>()?);
-                let instance_data = &mut *instance_data_guard.0;
-                let is_jianying = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.lemon.lvpro");
+                let mut instance_data_guard = RenderInstanceGuard {
+                    guard: effect.get_instance_data::<InstanceData>()?,
+                    pending_out: is_jianying.then_some(&mut jianying_pending),
+                };
+                let instance_data = &mut *instance_data_guard.guard;
                 if is_jianying {
                     let host_fps = instance_data.source_clip.get_frame_rate()?;
                     if !host_fps.is_finite() || host_fps <= 0.0 { return Err(Error::InvalidValue); }
@@ -2946,7 +3022,7 @@ impl Execute for GyroflowPlugin {
                 if src_size.2 <= 0 { src_size.2 = src_size.0 * 4 * 4 }; // assuming 32-bit float
                 if out_size.2 <= 0 { out_size.2 = out_size.0 * 4 * 4 }; // assuming 32-bit float
 
-                let dont_draw_outside = instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap(); // TODO: unwrap
+                let dont_draw_outside = instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap_or(false);
                 // `Fit` and DontDrawOutside both rely on the centered-content-band assumption.
                 // FillCrop/CenterCrop/Stretch deliver a buffer whose entire extent is valid
                 // source pixels (1:1 crop or stretched fill), so the input rect collapses to
@@ -3241,16 +3317,9 @@ impl Execute for GyroflowPlugin {
                     FAILED
                 }
                 })();
-                if is_jianying {
-                    let pending = {
-                        let mut instance_guard = effect.get_instance_data::<InstanceData>()?;
-                        let instance = &mut *instance_guard;
-                        !instance.params.fields.pending.is_empty()
-                    };
-                    if pending || autoload_pending {
-                        let mut properties: EffectInstance = effect.properties()?;
-                        <i32 as RawSetter<_>>::set_at(&mut properties, c"OfxPropParamSetNeedsSyncing".as_ptr(), 0, &1)?;
-                    }
+                if is_jianying && (jianying_pending || autoload_pending) {
+                    let mut properties: EffectInstance = effect.properties()?;
+                    <i32 as RawSetter<_>>::set_at(&mut properties, c"OfxPropParamSetNeedsSyncing".as_ptr(), 0, &1)?;
                 }
                 result
             }
@@ -3565,7 +3634,7 @@ impl Execute for GyroflowPlugin {
                 let instance_data = effect.get_instance_data::<InstanceData>()?;
                 let rod = instance_data.source_clip.get_region_of_definition(time)?;
                 let mut out_rod = rod;
-                if instance_data.plugin.original_output_size != (0, 0) && !instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap() { // TODO: unwrap
+                if instance_data.plugin.original_output_size != (0, 0) && !instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap_or(false) {
                     out_rod.x2 = instance_data.plugin.original_output_size.0 as f64;
                     out_rod.y2 = instance_data.plugin.original_output_size.1 as f64;
                 }
@@ -3920,7 +3989,7 @@ impl Execute for GyroflowPlugin {
                 }
 
                 let opencl_devices = gyroflow_plugin_base::opencl::OclWrapper::list_devices();
-                let wgpu_devices = std::thread::spawn(|| gyroflow_plugin_base::wgpu::WgpuWrapper::list_devices()).join().unwrap();
+                let wgpu_devices = std::thread::spawn(|| gyroflow_plugin_base::wgpu::WgpuWrapper::list_devices()).join().unwrap_or_default();
                 if !opencl_devices.is_empty() {
                     let _ = effect_properties.set_opencl_render_supported("true");
                     let _ = effect_properties.set_opengl_render_supported("true");

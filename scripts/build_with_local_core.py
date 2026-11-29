@@ -60,6 +60,8 @@ def prepare_workspace(root, core, output):
     # Cargo workspace members must remain available even when only one plugin is selected.
     for member in ["adobe", "common", "finalcut", "frei0r", "openfx"]:
         shutil.copytree(root / member, output / member, ignore=ignore_sources)
+    if (root / "vendor").is_dir():
+        shutil.copytree(root / "vendor", output / "vendor", ignore=ignore_sources)
     path = json.dumps((core / "src/core").as_posix(), ensure_ascii=False)
     manifest += '\n[patch."https://github.com/NiYien/gyroflow.git"]\ngyroflow-core = { path = ' + path + ' }\n'
     (output / "Cargo.toml").write_text(manifest, encoding="utf-8")

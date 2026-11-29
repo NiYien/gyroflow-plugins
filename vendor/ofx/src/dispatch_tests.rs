@@ -154,3 +154,61 @@ fn dispatch_handles_sync_status_reentry_and_destroys_the_real_type() {
     assert!(host.data.load(Ordering::SeqCst).is_null());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn main_entry_catches_panics_and_returns_failed() {
+    struct PanickingEffect {
+        entered: Arc<AtomicUsize>,
+    }
+    impl Execute for PanickingEffect {
+        fn execute(&self, _context: &PluginContext, action: &mut Action) -> Result<Int> {
+            match *action {
+                Action::Load => OK,
+                _ => {
+                    self.entered.fetch_add(1, Ordering::SeqCst);
+                    panic!("boom inside plugin action");
+                }
+            }
+        }
+    }
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::new();
+    registry.add(
+        "probe",
+        "probe",
+        ApiVersion(1),
+        PluginVersion(1, 0),
+        Box::new(PanickingEffect {
+            entered: entered.clone(),
+        }),
+        unused_set_host,
+        unused_entry,
+    );
+    let registry = Arc::new(registry);
+    let host = Box::new(Host {
+        data: AtomicPtr::new(ptr::null_mut()),
+        registry: Arc::downgrade(&registry),
+        nested_status: AtomicUsize::new(0),
+    });
+    registry
+        .dispatch(
+            "probe",
+            RawMessage::SetHost {
+                host: OfxHost {
+                    host: &*host as *const Host as OfxPropertySetHandle,
+                    fetchSuite: Some(fetch_suite),
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(dispatch(&registry, &host, b"OfxActionLoad\0").unwrap(), eOfxStatus_OK);
+
+    let status = crate::registry::catch_entry_panic("probe", || {
+        dispatch(&registry, &host, b"OfxActionDescribe\0")
+    });
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert_eq!(status, eOfxStatus_Failed);
+    assert!(registry.try_ofx_plugin(-1).is_none());
+    assert!(registry.try_ofx_plugin(99).is_none());
+}

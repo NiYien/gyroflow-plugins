@@ -63,6 +63,14 @@ impl Registry {
 		&self.plugins[index as usize].ofx_plugin()
 	}
 
+	pub fn try_ofx_plugin(&self, index: Int) -> Option<&OfxPlugin> {
+		if index >= 0 {
+			self.plugins.get(index as usize).map(|plugin| plugin.ofx_plugin())
+		} else {
+			None
+		}
+	}
+
 	pub fn dispatch(&self, plugin_module: &str, message: RawMessage) -> Result<Int> {
 		let found_plugin = self.plugin_modules.get(plugin_module).cloned();
 		if let Some(plugin_index) = found_plugin {
@@ -74,11 +82,46 @@ impl Registry {
 	}
 }
 
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+	if let Some(s) = payload.downcast_ref::<&str>() {
+		(*s).to_string()
+	} else if let Some(s) = payload.downcast_ref::<String>() {
+		s.clone()
+	} else {
+		"non-string panic payload".to_string()
+	}
+}
+
+pub(crate) fn catch_entry_panic<F>(plugin_module: &str, f: F) -> Int
+where
+	F: FnOnce() -> Result<Int>,
+{
+	match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+		Ok(result) => result.ok().unwrap_or(-1),
+		Err(payload) => {
+			error!(
+				"Panic in main_entry for {}: {}",
+				plugin_module,
+				format_panic_payload(payload.as_ref())
+			);
+			eOfxStatus_Failed
+		}
+	}
+}
+
 pub unsafe fn set_host_for_plugin(plugin_module: &str, host: *mut OfxHost) {
-	unsafe {
-		get_registry()
-			.dispatch(plugin_module, RawMessage::SetHost { host: *host })
-			.ok();
+	if host.is_null() {
+		error!("Null OfxHost passed to set_host for {}", plugin_module);
+		return;
+	}
+	if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+		let _ = get_registry().dispatch(plugin_module, RawMessage::SetHost { host: *host });
+	})) {
+		error!(
+			"Panic in set_host for {}: {}",
+			plugin_module,
+			format_panic_payload(payload.as_ref())
+		);
 	}
 }
 
@@ -91,20 +134,17 @@ pub fn main_entry_for_plugin(
 	in_args: OfxPropertySetHandle,
 	out_args: OfxPropertySetHandle,
 ) -> Int {
-	{
-		get_registry()
-			.dispatch(
-				plugin_module,
-				RawMessage::MainEntry {
-					action,
-					handle,
-					in_args,
-					out_args,
-				},
-			)
-			.ok()
-			.unwrap_or(-1)
-	}
+	catch_entry_panic(plugin_module, || {
+		get_registry().dispatch(
+			plugin_module,
+			RawMessage::MainEntry {
+				action,
+				handle,
+				in_args,
+				out_args,
+			},
+		)
+	})
 }
 
 pub fn init_registry<F>(init_function: F)
@@ -123,6 +163,47 @@ where
 
 pub fn get_registry() -> &'static Registry {
 	GLOBAL_REGISTRY.get().expect("plugin registry is initialized by the exports")
+}
+
+pub fn ofx_get_number_of_plugins<F>(init_function: F) -> Int
+where
+	F: FnOnce(&mut Registry),
+{
+	match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		init_registry(init_function);
+		get_registry().count()
+	})) {
+		Ok(count) => count,
+		Err(payload) => {
+			error!(
+				"Panic in OfxGetNumberOfPlugins: {}",
+				format_panic_payload(payload.as_ref())
+			);
+			0
+		}
+	}
+}
+
+pub fn ofx_get_plugin<F>(init_function: F, nth: Int) -> *const OfxPlugin
+where
+	F: FnOnce(&mut Registry),
+{
+	match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		init_registry(init_function);
+		get_registry()
+			.try_ofx_plugin(nth)
+			.map_or(std::ptr::null(), |plugin| plugin as *const OfxPlugin)
+	})) {
+		Ok(ptr) => ptr,
+		Err(payload) => {
+			error!(
+				"Panic in OfxGetPlugin({}): {}",
+				nth,
+				format_panic_payload(payload.as_ref())
+			);
+			std::ptr::null()
+		}
+	}
 }
 
 #[macro_export]
@@ -181,20 +262,14 @@ macro_rules! register_plugin {
 #[macro_export]
 macro_rules! build_plugin_registry {
 	($init_callback:ident) => {
-		fn init() {
-			init_registry($init_callback);
-		}
-
 		#[no_mangle]
 		pub extern "C" fn OfxGetNumberOfPlugins() -> Int {
-			init();
-			get_registry().count()
+			$crate::ofx_get_number_of_plugins($init_callback)
 		}
 
 		#[no_mangle]
 		pub extern "C" fn OfxGetPlugin(nth: Int) -> *const OfxPlugin {
-			init();
-			get_registry().ofx_plugin(nth) as *const OfxPlugin
+			$crate::ofx_get_plugin($init_callback, nth)
 		}
 
 		pub fn show_plugins() -> Vec<String> {
