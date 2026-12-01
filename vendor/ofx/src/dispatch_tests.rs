@@ -156,6 +156,121 @@ fn dispatch_handles_sync_status_reentry_and_destroys_the_real_type() {
 }
 
 #[test]
+fn unhandled_and_optional_actions_return_reply_default() {
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::new();
+    registry.add("probe", "probe", ApiVersion(1), PluginVersion(1, 0),
+        Box::new(Effect { callbacks, drops }),
+        unused_set_host, unused_entry);
+    let registry = Arc::new(registry);
+    let host = Box::new(Host { data: AtomicPtr::new(ptr::null_mut()), registry: Arc::downgrade(&registry),
+        nested_status: AtomicUsize::new(0) });
+    registry.dispatch("probe", RawMessage::SetHost { host: OfxHost {
+        host: &*host as *const Host as OfxPropertySetHandle, fetchSuite: Some(fetch_suite),
+    }}).unwrap();
+    assert_eq!(dispatch(&registry, &host, b"OfxActionLoad\0").unwrap(), eOfxStatus_OK);
+    dispatch(&registry, &host, b"OfxActionCreateInstance\0").unwrap();
+    for action in [
+        b"OfxActionBeginInstanceEdit\0".as_slice(),
+        b"OfxActionEndInstanceEdit\0".as_slice(),
+        b"OfxImageEffectActionGetFramesNeeded\0".as_slice(),
+        b"OfxCustomHostAction\0".as_slice(),
+    ] {
+        assert_eq!(dispatch(&registry, &host, action).unwrap(), eOfxStatus_ReplyDefault);
+    }
+    dispatch(&registry, &host, b"OfxActionDestroyInstance\0").unwrap();
+}
+
+#[test]
+fn reentrant_optional_actions_reply_default_while_render_reentry_fails() {
+    struct ReentrantProbeEffect {
+        drops: Arc<AtomicUsize>,
+    }
+    impl Execute for ReentrantProbeEffect {
+        fn execute(&self, context: &PluginContext, action: &mut Action) -> Result<Int> {
+            match *action {
+                Action::Load => OK,
+                Action::CreateInstance(ref mut effect) => {
+                    effect.set_instance_data(PrivateState { changes: 0, drops: self.drops.clone() })?;
+                    OK
+                }
+                Action::Render(ref mut effect, _) => {
+                    let _state = effect.get_instance_data::<PrivateState>()?;
+                    let properties: EffectInstance = effect.properties()?;
+                    let mut status: ParamHandle<String> = ParamHandle::new(
+                        properties.handle() as OfxParamHandle, properties.handle(),
+                        context.suites.property(), context.suites.parameter());
+                    // Reusing set_label triggers our mock host callback below while borrowed.
+                    status.set_label("reenter")?;
+                    OK
+                }
+                _ => REPLY_DEFAULT,
+            }
+        }
+    }
+
+    unsafe extern "C" fn reenter_all_actions(props: OfxPropertySetHandle, _: *const i8, _: i32, _: *const i8) -> OfxStatus {
+        let host = &*(props as *const Host);
+        let registry = host.registry.upgrade().unwrap();
+        let begin_edit = dispatch(&registry, host, b"OfxActionBeginInstanceEdit\0");
+        let frames_needed = dispatch(&registry, host, b"OfxImageEffectActionGetFramesNeeded\0");
+        let unknown = dispatch(&registry, host, b"OfxCustomHostAction\0");
+        let nested_render = dispatch(&registry, host, b"OfxImageEffectActionRender\0");
+        if matches!(begin_edit, Ok(s) if s == eOfxStatus_ReplyDefault)
+            && matches!(frames_needed, Ok(s) if s == eOfxStatus_ReplyDefault)
+            && matches!(unknown, Ok(s) if s == eOfxStatus_ReplyDefault)
+            && matches!(nested_render, Err(Error::InvalidAction))
+        {
+            host.nested_status.fetch_add(1, Ordering::SeqCst);
+            eOfxStatus_OK
+        } else {
+            eOfxStatus_Failed
+        }
+    }
+
+    unsafe extern "C" fn reenter_fetch_suite(_: OfxPropertySetHandle, name: *const i8, _: i32) -> *const std::ffi::c_void {
+        static PROPERTY: OnceLock<OfxPropertySuiteV1> = OnceLock::new();
+        static IMAGE: OnceLock<OfxImageEffectSuiteV1> = OnceLock::new();
+        static EMPTY: [usize; 64] = [0; 64];
+        match CStr::from_ptr(name).to_bytes() {
+            b"OfxPropertySuite" => PROPERTY.get_or_init(|| {
+                let mut suite: OfxPropertySuiteV1 = std::mem::zeroed();
+                suite.propGetPointer = Some(get_pointer);
+                suite.propSetPointer = Some(set_pointer);
+                suite.propGetString = Some(get_string);
+                suite.propSetString = Some(reenter_all_actions);
+                suite
+            }) as *const _ as *const std::ffi::c_void,
+            b"OfxImageEffectSuite" => IMAGE.get_or_init(|| {
+                let mut suite: OfxImageEffectSuiteV1 = std::mem::zeroed();
+                suite.getPropertySet = Some(get_properties);
+                suite
+            }) as *const _ as *const std::ffi::c_void,
+            _ => EMPTY.as_ptr() as *const std::ffi::c_void,
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::new();
+    registry.add("probe", "probe", ApiVersion(1), PluginVersion(1, 0),
+        Box::new(ReentrantProbeEffect { drops: drops.clone() }),
+        unused_set_host, unused_entry);
+    let registry = Arc::new(registry);
+    let host = Box::new(Host { data: AtomicPtr::new(ptr::null_mut()), registry: Arc::downgrade(&registry),
+        nested_status: AtomicUsize::new(0) });
+    registry.dispatch("probe", RawMessage::SetHost { host: OfxHost {
+        host: &*host as *const Host as OfxPropertySetHandle, fetchSuite: Some(reenter_fetch_suite),
+    }}).unwrap();
+    assert_eq!(dispatch(&registry, &host, b"OfxActionLoad\0").unwrap(), eOfxStatus_OK);
+    assert_eq!(dispatch(&registry, &host, b"OfxActionCreateInstance\0").unwrap(), eOfxStatus_OK);
+    assert_eq!(dispatch(&registry, &host, b"OfxImageEffectActionRender\0").unwrap(), eOfxStatus_OK);
+    assert_eq!(host.nested_status.load(Ordering::SeqCst), 1);
+    assert_eq!(dispatch(&registry, &host, b"OfxActionDestroyInstance\0").unwrap(), eOfxStatus_ReplyDefault);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn main_entry_catches_panics_and_returns_failed() {
     struct PanickingEffect {
         entered: Arc<AtomicUsize>,

@@ -83,6 +83,24 @@ pub trait Plugin: Dispatch + MapAction + Execute {
 	fn suites(&self) -> &Suites;
 }
 
+fn action_trace_enabled() -> bool {
+	static ENABLED: OnceLock<bool> = OnceLock::new();
+	*ENABLED.get_or_init(|| {
+		std::env::var("GYROFLOW_OFX_ACTION_TRACE")
+			.ok()
+			.map(|v| {
+				let v = v.trim();
+				v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+			})
+			.unwrap_or(false)
+	})
+}
+
+fn action_trace_elapsed_ms() -> u128 {
+	static START: OnceLock<std::time::Instant> = OnceLock::new();
+	START.get_or_init(std::time::Instant::now).elapsed().as_millis()
+}
+
 pub struct PluginDescriptor {
 	plugin_id: CString,
 	module_name: String,
@@ -210,7 +228,8 @@ impl MapAction for PluginDescriptor {
 				BeginSequenceRender => map_args! { BeginSequenceRender(in_args) },
 				Render => map_args! { Render(in_args) },
 				EndSequenceRender => map_args!(EndSequenceRender(in_args)),
-				_ => Err(Error::InvalidAction),
+				GetFramesNeeded => map_args!(GetFramesNeeded()),
+				_ => Ok(Action::Unhandled),
 			}
 		} else if let Some(action) = self.global_action_index.find(name) {
 			use GlobalAction::*;
@@ -221,19 +240,21 @@ impl MapAction for PluginDescriptor {
 				SyncPrivateData => map_args! { SyncPrivateData() },
 				PurgeCaches => map_args! { PurgeCaches() },
 				CreateInstance => map_args!(CreateInstance()),
+				BeginInstanceEdit => map_args!(BeginInstanceEdit()),
+				EndInstanceEdit => map_args!(EndInstanceEdit()),
 				OpenGLContextAttached => map_args!(OpenGLContextAttached()),
 				OpenGLContextDetached => map_args!(OpenGLContextDetached()),
 				BeginInstanceChanged => map_args!(BeginInstanceChanged(in_args)),
 				InstanceChanged => map_args!(InstanceChanged(in_args)),
 				EndInstanceChanged => map_args!(EndInstanceChanged(in_args)),
 				DestroyInstance => map_args!(DestroyInstance()), // handled by the library
-				_ => Err(Error::InvalidAction),
+				_ => Ok(Action::Unhandled),
 			}
 		} else {
-			warn!("map_action: No action matching {:?}", unsafe {
+			debug!("map_action: Unhandled action {:?}", unsafe {
 				CStr::from_ptr(action)
 			});
-			Err(Error::InvalidAction)
+			Ok(Action::Unhandled)
 		}
 	}
 }
@@ -277,22 +298,50 @@ impl Dispatch for PluginDescriptor {
 				in_args,
 				out_args,
 			} => {
+				let action_label = action_trace_enabled().then(|| {
+					unsafe { CStr::from_ptr(action) }.to_string_lossy().into_owned()
+				});
 				let mut mapped_action = self.map_action(action, handle, in_args, out_args)?;
 				if instance::is_borrowed(handle as usize) {
 					// These notifications acknowledge our own host writes while the
 					// outer callback already owns the private state. Do not borrow it twice.
-					return match mapped_action {
+					let status = match mapped_action {
 						Action::InstanceChanged(_, ref args) if args.get_change_reason()? == Change::PluginEdited => OK,
 						Action::BeginInstanceChanged(..) | Action::EndInstanceChanged(..)
+						| Action::BeginInstanceEdit(..) | Action::EndInstanceEdit(..)
+						| Action::GetFramesNeeded(..) | Action::Unhandled
 						| Action::GetClipPreferences(..) | Action::GetRegionOfDefinition(..)
 						| Action::GetRegionsOfInterest(..) | Action::SyncPrivateData(..) => REPLY_DEFAULT,
 						_ => Err(Error::InvalidAction),
 					};
+					if let Some(ref name) = action_label {
+						info!(
+							target: "ofx_trace",
+							"phase=reentrant t_ms={} tid={:?} handle={:p} action={} status={:?}",
+							action_trace_elapsed_ms(),
+							std::thread::current().id(),
+							handle,
+							name,
+							status
+						);
+					}
+					return status;
 				}
 
 				self.before_execute(&mapped_action)?;
 
-				if let (Some(host), Some(suites)) = (self.host.get(), self.suites.get().cloned()) {
+				if let Some(ref name) = action_label {
+					info!(
+						target: "ofx_trace",
+						"phase=enter t_ms={} tid={:?} handle={:p} action={}",
+						action_trace_elapsed_ms(),
+						std::thread::current().id(),
+						handle,
+						name
+					);
+				}
+
+				let status = if let (Some(host), Some(suites)) = (self.host.get(), self.suites.get().cloned()) {
 					let plugin_context = PluginContext {
 						host: ImageEffectHost::new(host.host, suites.property()),
 						suites,
@@ -302,7 +351,19 @@ impl Dispatch for PluginDescriptor {
 					status
 				} else {
 					OK
+				};
+				if let Some(ref name) = action_label {
+					info!(
+						target: "ofx_trace",
+						"phase=leave t_ms={} tid={:?} handle={:p} action={} status={:?}",
+						action_trace_elapsed_ms(),
+						std::thread::current().id(),
+						handle,
+						name,
+						status
+					);
 				}
+				status
 			}
 		}
 	}
