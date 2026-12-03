@@ -40,9 +40,10 @@ pub use image::*;
 pub use instance::InstanceDataGuard;
 use registry::*;
 
-pub use ofx_sys::{OfxHost, OfxPlugin, OfxPropertySetHandle};
+pub use ofx_sys::{OfxHost, OfxParamHandle, OfxParameterSuiteV1, OfxPlugin, OfxPropertySetHandle, OfxPropertySuiteV1, OfxStatus};
 pub use registry::{
-	get_registry, init_registry, main_entry_for_plugin, set_host_for_plugin, Registry,
+	get_registry, init_registry, main_entry_for_plugin, ofx_get_number_of_plugins,
+	ofx_get_plugin, set_host_for_plugin, Registry,
 };
 
 #[macro_export]

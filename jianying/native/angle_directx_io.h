@@ -2,15 +2,29 @@
 #pragma once
 #include "angle_io.h"
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <wrl/client.h>
 #include <cstdint>
 
 struct AngleDirectX {
+    struct MultithreadLock {
+        ID3D11Multithread* lock;
+        explicit MultithreadLock(ID3D11Multithread* mt) noexcept : lock(mt) {
+            if (lock) lock->Enter();
+        }
+        ~MultithreadLock() noexcept {
+            if (lock) lock->Leave();
+        }
+        MultithreadLock(const MultithreadLock&) = delete;
+        MultithreadLock& operator=(const MultithreadLock&) = delete;
+    };
+
     HMODULE egl=nullptr;
     void* display=nullptr;
     void* config=nullptr;
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    Microsoft::WRL::ComPtr<ID3D11Multithread> multithread;
     void* (WINAPI *getProc)(const char*)=nullptr;
     void* (WINAPI *createSurface)(void*,unsigned,void*,void*,const int*)=nullptr;
     unsigned (WINAPI *bindImage)(void*,void*,int)=nullptr;
@@ -41,7 +55,15 @@ struct AngleDirectX {
         if(!display || !queryDisplay(display,0x322C,&eglDevice) || !queryDevice(reinterpret_cast<void*>(eglDevice),0x33A1,&d3dDevice) || !d3dDevice)
             throw std::runtime_error("Cannot query ANGLE D3D11 device");
         device=reinterpret_cast<ID3D11Device*>(d3dDevice);
+        if ((device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0)
+            throw std::runtime_error("ANGLE D3D11 device is single-threaded");
         device->GetImmediateContext(context.GetAddressOf());
+        if(!context) throw std::runtime_error("Cannot query ANGLE D3D11 immediate context");
+        if (FAILED(context.As(&multithread)) && FAILED(device.As(&multithread)))
+            throw std::runtime_error("ANGLE D3D11 device does not expose ID3D11Multithread");
+        multithread->SetMultithreadProtected(TRUE);
+        if (!multithread->GetMultithreadProtected())
+            throw std::runtime_error("Failed to enable D3D11 multithread protection");
         const int attrs[]={0x3033,1,0x3040,0x40,0x3024,8,0x3023,8,0x3022,8,0x3021,8,0x303A,1,0x3038};
         int count=0;
         if(!choose(display,attrs,&config,1,&count) || !count) throw std::runtime_error("No EGL RGBA pbuffer config");
@@ -57,6 +79,7 @@ struct AngleD3DTexture {
     bool bound=false;
     int width,height;
     AngleD3DTexture(AngleDirectX& d,AngleIO& g,int w,int h):dx(d),gl(g),width(w),height(h) {
+        if(w<=0 || h<=0) throw std::runtime_error("Invalid D3D11 texture dimensions");
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=w;desc.Height=h;desc.MipLevels=1;desc.ArraySize=1;
         desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;
@@ -68,11 +91,16 @@ struct AngleD3DTexture {
         surface=dx.createSurface(dx.display,0x33A3,texture.Get(),dx.config,attrs);
         if(!surface) throw std::runtime_error("D3D11 EGL pbuffer creation failed: "+std::to_string(dx.getError()));
         gl.genTextures(1,&glTexture);
+        if(!glTexture) {
+            dx.destroySurface(dx.display,surface);
+            surface=nullptr;
+            throw std::runtime_error("D3D11 GL texture allocation failed");
+        }
     }
-    ~AngleD3DTexture() {
-        if(bound) dx.releaseImage(dx.display,surface,0x3084);
-        if(glTexture) gl.deleteTextures(1,&glTexture);
-        if(surface) dx.destroySurface(dx.display,surface);
+    ~AngleD3DTexture() noexcept {
+        if(bound && dx.releaseImage && dx.display && surface) dx.releaseImage(dx.display,surface,0x3084);
+        if(glTexture && gl.deleteTextures) gl.deleteTextures(1,&glTexture);
+        if(surface && dx.destroySurface && dx.display) dx.destroySurface(dx.display,surface);
     }
     void bind() {
         gl.bindTexture(0x0DE1,glTexture);
@@ -88,6 +116,7 @@ struct AngleD3DTexture {
         HRESULT result=dx.device->CreateRenderTargetView(texture.Get(),nullptr,view.GetAddressOf());
         if(FAILED(result)) throw std::runtime_error("D3D11 clear view creation failed");
         const float transparent[4]{};
+        AngleDirectX::MultithreadLock lock(dx.multithread.Get());
         dx.context->ClearRenderTargetView(view.Get(),transparent);
         dx.context->Flush();
     }

@@ -230,7 +230,10 @@ pub fn frame_from_timetype(time: TimeType) -> f64 {
     match time {
         TimeType::Frame(x) => x,
         TimeType::FrameOrMicrosecond((Some(x), _)) => x,
-        _ => panic!("Shouldn't happen"),
+        _ => {
+            log::error!("Unexpected TimeType in frame_from_timetype: {time:?}");
+            0.0
+        }
     }
 }
 
@@ -256,17 +259,43 @@ fn prepare_jianying_gpu(stab: &StabilizationManager, buffers: &Buffers) -> Resul
         log::error!(target: "jianying_ofx", "Jianying requires WGPU; remove NO_WGPU from the host environment");
         return Err(Error::InvalidValue);
     }
-    let mut stabilization = stab.stabilization.write();
-    if stabilization.initialized_backend.get_hash() != stabilization.get_current_checksum(buffers)
-        || stabilization.pending_device_change.is_some() {
+    static JIANYING_WGPU_DEVICE: std::sync::OnceLock<Option<(Vec<String>, usize)>> = std::sync::OnceLock::new();
+    let cached = JIANYING_WGPU_DEVICE.get_or_init(|| {
         // Select through the existing device API without probing OpenCL or changing host environment.
         let devices = prepare_processing_device_infos(wgpu::WgpuWrapper::list_devices());
-        let Some((device, _)) = select_processing_device(&devices, "", "") else {
-            log::error!(target: "jianying_ofx", "No hardware WGPU adapter is available for Jianying");
-            return Err(Error::InvalidValue);
-        };
-        *GPU_LIST.write() = devices.iter().map(|device| device.list_name.clone()).collect();
-        stabilization.set_device(device.raw_index as isize);
+        let (device, _) = select_processing_device(&devices, "", "")?;
+        let list_names: Vec<String> = devices.iter().map(|d| d.list_name.clone()).collect();
+        *GPU_LIST.write() = list_names.clone();
+        log::info!(
+            target: "jianying_ofx",
+            "Selected WGPU device: list_name={} vendor={} type={:?} raw_index={}",
+            device.list_name,
+            device.vendor,
+            device.device_type,
+            device.raw_index
+        );
+        Some((list_names, device.raw_index))
+    });
+    let Some((list_names, raw_index)) = cached.as_ref() else {
+        log::error!(target: "jianying_ofx", "No hardware WGPU adapter is available for Jianying");
+        return Err(Error::InvalidValue);
+    };
+    {
+        let stabilization = stab.stabilization.read();
+        if stabilization.initialized_backend.get_hash() == stabilization.get_current_checksum(buffers)
+            && stabilization.pending_device_change.is_none()
+        {
+            return Ok(());
+        }
+    }
+    if *GPU_LIST.read() != *list_names {
+        *GPU_LIST.write() = list_names.clone();
+    }
+    let mut stabilization = stab.stabilization.write();
+    if stabilization.initialized_backend.get_hash() != stabilization.get_current_checksum(buffers)
+        || stabilization.pending_device_change.is_some()
+    {
+        stabilization.set_device(*raw_index as isize);
     }
     Ok(())
 }
@@ -282,6 +311,16 @@ fn update_synchronization_status(plugin: &mut GyroflowPluginBaseInstance, params
     } else {
         plugin.set_status(params, t!("status.not_synced"), t!("status.not_synced_hint"), false);
     }
+}
+
+fn ofx_action_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("GYROFLOW_OFX_ACTION_TRACE").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "on" | "ON")
+        )
+    })
 }
 
 /// Diagnostic kill-switch for the anamorphic physical-aspect band guesses
@@ -703,7 +742,50 @@ pub(crate) fn passthrough_copy_source_to_output(buffers: &mut Buffers, _host_str
         #[cfg(target_os = "windows")]
         (BufferSource::DirectX11 { texture: src, device: src_device, device_context: src_context },
          BufferSource::DirectX11 { texture: dst, device: dst_device, device_context: dst_context }) => {
-            use windows::{core::Interface, Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D}};
+            use windows::{
+                core::Interface,
+                Win32::Graphics::Direct3D11::{
+                    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+                },
+            };
+            struct D3D11PassthroughGuard {
+                multithread: Option<ID3D11Multithread>,
+                _lock: std::sync::MutexGuard<'static, ()>,
+            }
+            impl D3D11PassthroughGuard {
+                unsafe fn enter(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Self {
+                    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+                    let lock = LOCK
+                        .get_or_init(|| std::sync::Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let multithread = context
+                        .cast::<ID3D11Multithread>()
+                        .or_else(|_| device.cast::<ID3D11Multithread>())
+                        .ok();
+                    if let Some(ref mt) = multithread {
+                        unsafe {
+                            if !mt.GetMultithreadProtected().as_bool() {
+                                let _ = mt.SetMultithreadProtected(true);
+                            }
+                            mt.Enter();
+                        }
+                    }
+                    Self {
+                        multithread,
+                        _lock: lock,
+                    }
+                }
+            }
+            impl Drop for D3D11PassthroughGuard {
+                fn drop(&mut self) {
+                    if let Some(ref mt) = self.multithread {
+                        unsafe {
+                            mt.Leave();
+                        }
+                    }
+                }
+            }
             if src_device != dst_device || src_context != dst_context {
                 return Err("DirectX11 passthrough requires one device and context");
             }
@@ -713,7 +795,10 @@ pub(crate) fn passthrough_copy_source_to_output(buffers: &mut Buffers, _host_str
                 let source = ID3D11Texture2D::from_raw_borrowed(src).ok_or("missing DirectX11 source")?;
                 let output = ID3D11Texture2D::from_raw_borrowed(dst).ok_or("missing DirectX11 output")?;
                 let fence = wgpu_interop_directx::DirectX11Fence::new(device).map_err(|_| "DirectX11 passthrough fence creation failed")?;
-                context.CopyResource(output, source);
+                {
+                    let _guard = D3D11PassthroughGuard::enter(device, context);
+                    context.CopyResource(output, source);
+                }
                 fence.synchronize(context).map_err(|_| "DirectX11 passthrough synchronization failed")?;
             }
             Ok(())
@@ -1081,14 +1166,45 @@ define_params!(ParamHandler {
     set_enabled: s p, e { if s.buffer_host_writes { s.pending.defer_enabled(p, e)?; } else if p.get_enabled()? != e { p.set_enabled(e)?; } Ok(()) },
     set_visible: s p, v { if s.buffer_host_writes { s.pending.defer_visible(p, v)?; } else if p.get_secret()? == v { p.set_secret(!v)?; } Ok(()) },
     get_bool_at_time: s p, t { if s.buffer_host_writes { if let Some(v) = s.pending.peek_bool(p) { return Ok(v); } } Ok(p.get_value_at_time(parameter_frame_for_host(t, s.is_jianying, s.is_mac_jianying, s.host_fps))?) },
-    get_f64_at_time:  s p, t { if s.buffer_host_writes { if let Some(v) = s.pending.peek_f64(p) { return Ok(v); } } Ok(p.get_value_at_time(parameter_frame_for_host(t, s.is_jianying, s.is_mac_jianying, s.host_fps))?) },
-    set_f64_at_time: s p, t, v {
-        if s.buffer_host_writes { return Err("Host keyframes must be initialized before Render".into()); }
-        s.pending.forget(p);
-        Ok(p.set_value_at_time(parameter_frame_for_host(t, s.is_jianying, s.is_mac_jianying, s.host_fps), v)?)
+    get_f64_at_time:  s p, t {
+        let frame = parameter_frame_for_host(t, s.is_jianying, s.is_mac_jianying, s.host_fps);
+        if s.buffer_host_writes {
+            if let Some(v) = s.pending.peek_keyframe_at_time(p, frame) { return Ok(v); }
+            if let Some(v) = s.pending.peek_f64(p) { return Ok(v); }
+        }
+        Ok(p.get_value_at_time(frame)?)
     },
-    is_keyframed: _s p { p.get_num_keys().unwrap_or_default() > 0 },
+    set_f64_at_time: s p, t, v {
+        let frame = parameter_frame_for_host(t, s.is_jianying, s.is_mac_jianying, s.host_fps);
+        if s.buffer_host_writes {
+            if s.is_jianying { return Err("Host keyframes must be initialized before Render".into()); }
+            s.pending.defer_keyframe(p, frame, v);
+            return Ok(());
+        }
+        s.pending.forget(p);
+        Ok(p.set_value_at_time(frame, v)?)
+    },
+    is_keyframed: s p {
+        if s.buffer_host_writes {
+            if let Some(keys) = s.pending.peek_keyframes(p) {
+                return !keys.is_empty();
+            }
+        }
+        p.get_num_keys().unwrap_or_default() > 0
+    },
     get_keyframes: s p {
+        if s.buffer_host_writes {
+            if let Some(keys) = s.pending.peek_keyframes(p) {
+                return keys.iter().map(|&(time, val)| {
+                    let key_time = if s.is_jianying {
+                        TimeType::FrameOrMicrosecond((Some(time), Some((time / s.host_fps * 1_000_000.0).round() as i64)))
+                    } else {
+                        TimeType::Frame(time)
+                    };
+                    (key_time, val)
+                }).collect();
+            }
+        }
         let num_keys = p.get_num_keys().unwrap_or_default();
         let mut ret = Vec::with_capacity(num_keys as usize);
         for i in 0..num_keys {
@@ -1104,7 +1220,11 @@ define_params!(ParamHandler {
         ret
     },
     clear_keyframes: s p {
-        if s.buffer_host_writes { return Err("Host keyframes must be initialized before Render".into()); }
+        if s.buffer_host_writes {
+            if s.is_jianying { return Err("Host keyframes must be initialized before Render".into()); }
+            s.pending.defer_clear_keyframes(p);
+            return Ok(());
+        }
         s.pending.forget(p);
         Ok(p.delete_all_keys()?)
     },
@@ -1241,12 +1361,18 @@ struct InstanceData {
     host_input_sizing_stretch_warned: bool,
 }
 
-struct RenderInstanceGuard<'a>(ofx::InstanceDataGuard<'a, InstanceData>);
+struct RenderInstanceGuard<'a, 'b> {
+    guard: ofx::InstanceDataGuard<'a, InstanceData>,
+    pending_out: Option<&'b mut bool>,
+}
 
-impl Drop for RenderInstanceGuard<'_> {
+impl Drop for RenderInstanceGuard<'_, '_> {
     fn drop(&mut self) {
+        if let Some(pending_out) = self.pending_out.as_mut() {
+            **pending_out = !self.guard.params.fields.pending.is_empty();
+        }
         // Buffered writes belong to locked render preparation, not GPU processing.
-        self.0.params.fields.buffer_host_writes = false;
+        self.guard.params.fields.buffer_host_writes = false;
     }
 }
 
@@ -1407,6 +1533,118 @@ impl InstanceData {
         Ok(stab)
     }
 
+    fn read_hidden_string(params: &ParamHandler, handle: &ParamHandle<String>) -> String {
+        if params.fields.buffer_host_writes {
+            if let Some(value) = params.fields.pending.peek_string(handle) {
+                return value;
+            }
+        }
+        handle.get_value().unwrap_or_default()
+    }
+
+    fn write_hidden_string(params: &mut ParamHandler, handle: &ParamHandle<String>, value: String) -> Result<()> {
+        if params.fields.buffer_host_writes {
+            params.fields.pending.defer_string(handle, value)?;
+        } else {
+            params.fields.pending.forget(handle);
+            if handle.get_value().ok().as_deref() != Some(value.as_str()) {
+                handle.set_value(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_hidden_bool(params: &ParamHandler, handle: &ParamHandle<bool>) -> bool {
+        if params.fields.buffer_host_writes {
+            if let Some(value) = params.fields.pending.peek_bool(handle) {
+                return value;
+            }
+        }
+        handle.get_value().unwrap_or(false)
+    }
+
+    fn write_hidden_bool(params: &mut ParamHandler, handle: &ParamHandle<bool>, value: bool) -> Result<()> {
+        if params.fields.buffer_host_writes {
+            params.fields.pending.defer_bool(handle, value)?;
+        } else {
+            params.fields.pending.forget(handle);
+            if handle.get_value().ok() != Some(value) {
+                handle.set_value(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn param_key_by_name(&self, name: &str) -> Option<usize> {
+        let key = match name {
+            "Status" => self.params.status.handle() as usize,
+            "InstanceId" => self.params.instance_id.handle() as usize,
+            "ProjectData" => self.params.project_data.handle() as usize,
+            "EmbeddedLensProfile" => self.params.embedded_lens.handle() as usize,
+            "EmbeddedPreset" => self.params.embedded_preset.handle() as usize,
+            "ProjectPath" => self.params.project_path.handle() as usize,
+            "OpenGyroflow" => self.params.open_in_gyroflow.handle() as usize,
+            "ReloadProject" => self.params.reload_project.handle() as usize,
+            "OutputSizeSwap" => self.params.output_swap.handle() as usize,
+            "OutputSizeToTimeline" => self.params.output_size_fit.handle() as usize,
+            "UseDynamicZoom" => self.params.use_dynamic_zoom.handle() as usize,
+            "UseStaticZoom" => self.params.use_static_zoom.handle() as usize,
+            "LoadedProject" => self.params.loaded_project.handle() as usize,
+            "LoadedPreset" => self.params.loaded_preset.handle() as usize,
+            "LoadedLens" => self.params.loaded_lens.handle() as usize,
+            "TranslationStatus" => self.params.translation_status.handle() as usize,
+            "DisableStretch" => self.params.disable_stretch.handle() as usize,
+            "ToggleOverview" => self.params.toggle_overview.handle() as usize,
+            "DontDrawOutside" => self.params.dont_draw_outside.handle() as usize,
+            "IncludeProjectData" => self.params.include_project_data.handle() as usize,
+            "UseGyroflowsKeyframes" => self.params.use_gyroflows_keyframes.handle() as usize,
+            "FlipHorizontal" => self.params.flip_horizontal.handle() as usize,
+            "FlipVertical" => self.params.flip_vertical.handle() as usize,
+            "TranslationInitialized" => self.params.translation_initialized.handle() as usize,
+            "TranslationEnabled" => self.params.translation_enabled.handle() as usize,
+            "TranslationAuto" => self.params.translation_auto.handle() as usize,
+            "TranslationAlongAxis" => self.params.translation_along_axis.handle() as usize,
+            "Fov" => self.params.fov.handle() as usize,
+            "Smoothness" => self.params.smoothness.handle() as usize,
+            "ZoomLimit" => self.params.zoom_limit.handle() as usize,
+            "LensCorrectionStrength" => self.params.lens_correction_strength.handle() as usize,
+            "HorizonLockAmount" => self.params.horizon_lock_amount.handle() as usize,
+            "HorizonLockRoll" => self.params.horizon_lock_roll.handle() as usize,
+            "AdditionalYaw" => self.params.additional_yaw.handle() as usize,
+            "AdditionalPitch" => self.params.additional_pitch.handle() as usize,
+            "Rotation" => self.params.rotation.handle() as usize,
+            "VideoSpeed" => self.params.video_speed.handle() as usize,
+            "OutputWidth" => self.params.output_width.handle() as usize,
+            "OutputHeight" => self.params.output_height.handle() as usize,
+            "OutputZoom" => self.params.output_zoom.handle() as usize,
+            "OutputRotation" => self.params.output_rotation_param.handle() as usize,
+            "OutputOffsetX" => self.params.output_offset_x.handle() as usize,
+            "OutputOffsetY" => self.params.output_offset_y.handle() as usize,
+            "TranslationReference" => self.params.translation_reference.handle() as usize,
+            "TranslationSmoothness" => self.params.translation_smoothness.handle() as usize,
+            "InputRotation" => self.params.input_rotation.handle() as usize,
+            "Interpolation" => self.params.interpolation.handle() as usize,
+            "IntegrationMethod" => self.params.integration_method.handle() as usize,
+            "ZoomMode" => self.params.zoom_mode.handle() as usize,
+            "HostInputSizing" => self.host_input_sizing.handle() as usize,
+            "DetectedMismatchMode" => self.detected_mismatch_mode.handle() as usize,
+            "DetectedHostTrim" => self.detected_host_trim.handle() as usize,
+            "InputRotationManuallyEdited" => self.input_rotation_manually_edited.handle() as usize,
+            "SmoothnessManuallyEdited" => self.smoothness_manually_edited.handle() as usize,
+            "LensCorrectionStrengthManuallyEdited" => self.lens_correction_strength_manually_edited.handle() as usize,
+            "HorizonLockAmountManuallyEdited" => self.horizon_lock_amount_manually_edited.handle() as usize,
+            "ZoomModeManuallyEdited" => self.zoom_mode_manually_edited.handle() as usize,
+            _ => return None,
+        };
+        Some(key)
+    }
+
+    fn forget_pending_by_name(&mut self, name: &str) {
+        if let Some(key) = self.param_key_by_name(name) {
+            self.params.fields.pending.forget_handle(key);
+        }
+    }
+
     // Drain `self.pending_paste_merge` and apply the 2-tier priority per param. After the
     // shared reload block has populated host params with `A.gyroflow` defaults, for each
     // param we either overwrite with B's manually-edited value (snapshot.flag = true) or
@@ -1426,7 +1664,7 @@ impl InstanceData {
         if let PasteableValue::F64(v) = outcome.value {
             let _ = self.params.set_f64(Params::Smoothness, v);
         }
-        let _ = self.smoothness_manually_edited.set_value(outcome.host_manual_flag);
+        let _ = Self::write_hidden_bool(&mut self.params, &self.smoothness_manually_edited, outcome.host_manual_flag);
 
         // --- LensCorrectionStrength (f64) ---
         let project_default = self.params.get_f64(Params::LensCorrectionStrength).unwrap_or_default();
@@ -1437,7 +1675,7 @@ impl InstanceData {
         if let PasteableValue::F64(v) = outcome.value {
             let _ = self.params.set_f64(Params::LensCorrectionStrength, v);
         }
-        let _ = self.lens_correction_strength_manually_edited.set_value(outcome.host_manual_flag);
+        let _ = Self::write_hidden_bool(&mut self.params, &self.lens_correction_strength_manually_edited, outcome.host_manual_flag);
 
         // --- HorizonLockAmount (f64) ---
         let project_default = self.params.get_f64(Params::HorizonLockAmount).unwrap_or_default();
@@ -1448,7 +1686,7 @@ impl InstanceData {
         if let PasteableValue::F64(v) = outcome.value {
             let _ = self.params.set_f64(Params::HorizonLockAmount, v);
         }
-        let _ = self.horizon_lock_amount_manually_edited.set_value(outcome.host_manual_flag);
+        let _ = Self::write_hidden_bool(&mut self.params, &self.horizon_lock_amount_manually_edited, outcome.host_manual_flag);
 
         // --- ZoomMode (i32) ---
         let project_default = self.params.get_i32(Params::ZoomMode).unwrap_or_default();
@@ -1459,7 +1697,7 @@ impl InstanceData {
         if let PasteableValue::I32(v) = outcome.value {
             let _ = self.params.set_i32(Params::ZoomMode, v);
         }
-        let _ = self.zoom_mode_manually_edited.set_value(outcome.host_manual_flag);
+        let _ = Self::write_hidden_bool(&mut self.params, &self.zoom_mode_manually_edited, outcome.host_manual_flag);
 
         // --- InputRotation (i32) ---
         let project_default = self.params.get_i32(Params::InputRotation).unwrap_or_default();
@@ -1470,7 +1708,7 @@ impl InstanceData {
         if let PasteableValue::I32(v) = outcome.value {
             let _ = self.params.set_i32(Params::InputRotation, v);
         }
-        let _ = self.input_rotation_manually_edited.set_value(outcome.host_manual_flag);
+        let _ = Self::write_hidden_bool(&mut self.params, &self.input_rotation_manually_edited, outcome.host_manual_flag);
 
         // Downstream in `Render` (and `InstanceChanged` for IR edits), `apply_openfx_input_rotation_override`
         // is called after `stab_manager` returns. It reads the (now merged) host `InputRotation`
@@ -1777,7 +2015,10 @@ impl InstanceData {
                 }
                 // Mark this write as plugin-initiated.
                 self.expected_internal_project_path = Some(new_path.clone());
-                self.params.set_string(Params::ProjectPath, &new_path).unwrap(); // TODO: unwrap
+                self.params.set_string(Params::ProjectPath, &new_path).map_err(|e| {
+                    log::error!("Failed to update ProjectPath: {e:?}");
+                    Error::InvalidAction
+                })?;
                 return Ok(current_file.project_path.is_none());
             }
         }
@@ -1877,23 +2118,23 @@ fn snapshot_paste_state(
         smoothness: params
             .get_f64(Params::Smoothness)
             .ok()
-            .map(|v| (v, smoothness_flag.get_value().unwrap_or(false))),
+            .map(|v| (v, InstanceData::read_hidden_bool(params, smoothness_flag))),
         lens_correction_strength: params
             .get_f64(Params::LensCorrectionStrength)
             .ok()
-            .map(|v| (v, lens_correction_strength_flag.get_value().unwrap_or(false))),
+            .map(|v| (v, InstanceData::read_hidden_bool(params, lens_correction_strength_flag))),
         horizon_lock_amount: params
             .get_f64(Params::HorizonLockAmount)
             .ok()
-            .map(|v| (v, horizon_lock_amount_flag.get_value().unwrap_or(false))),
+            .map(|v| (v, InstanceData::read_hidden_bool(params, horizon_lock_amount_flag))),
         zoom_mode: params
             .get_i32(Params::ZoomMode)
             .ok()
-            .map(|v| (v, zoom_mode_flag.get_value().unwrap_or(false))),
+            .map(|v| (v, InstanceData::read_hidden_bool(params, zoom_mode_flag))),
         input_rotation: params
             .get_i32(Params::InputRotation)
             .ok()
-            .map(|v| (v, input_rotation_flag.get_value().unwrap_or(false))),
+            .map(|v| (v, InstanceData::read_hidden_bool(params, input_rotation_flag))),
     }
 }
 
@@ -2191,6 +2432,40 @@ impl GyroflowPlugin {
         instance.params.fields.buffer_host_writes = previous_buffer_mode;
         instance.jianying_protocol.committing = false;
         result
+    }
+
+    fn flush_deferred_host_writes(&self, effect: &mut ImageEffectHandle, skip_param: Option<(&str, Change)>) -> Result<()> {
+        // Hold InstanceData across flush() so any synchronous host notifications
+        // hit vendor/ofx's active-borrow guard and do not re-enter or trigger paste detection.
+        let mut instance_data_guard = effect.get_instance_data::<InstanceData>()?;
+        let instance_data = &mut *instance_data_guard;
+        if instance_data.params.fields.pending.is_empty() {
+            return Ok(());
+        }
+        if let Some((name, reason)) = skip_param {
+            if name == "ProjectPath" {
+                let raw_pp = instance_data.params.project_path.get_value().unwrap_or_default();
+                if !raw_pp.is_empty() && instance_data.expected_internal_project_path.as_deref() != Some(raw_pp.as_str()) {
+                    if ofx_action_trace_enabled() {
+                        log::info!(target: "ofx_trace", "flush_deferred_host_writes cleared stale pending writes on external ProjectPath change");
+                    }
+                    instance_data.params.fields.pending.clear();
+                    return Ok(());
+                }
+            }
+            if reason == Change::UserEdited {
+                instance_data.forget_pending_by_name(name);
+            }
+        }
+        instance_data.params.fields.buffer_host_writes = false;
+        let (values, keyframes, properties) = instance_data.params.fields.pending.counts();
+        let flush_res = instance_data.params.fields.pending.flush();
+        if ofx_action_trace_enabled() {
+            log::info!(target: "ofx_trace", "flush_deferred_host_writes values={values} keyframes={keyframes} properties={properties} result={flush_res:?}");
+        } else if let Err(ref err) = flush_res {
+            log::warn!("Failed to flush deferred OFX writes: {err:?}");
+        }
+        Ok(())
     }
 }
 
@@ -2512,6 +2787,7 @@ impl Execute for GyroflowPlugin {
                 // Read-only discovery must still request Sync when an unbound Metal copy returns early.
                 let autoload_pending = is_mac_jianying && discover_jianying_project(_plugin_context, effect)?.project.is_some();
                 let mac_queue = if is_mac_jianying { Some(jianying_macos::render_queue(in_args)?) } else { None };
+                let mut render_pending = false;
                 let result = (|| -> Result<Int> {
                 let _time = std::time::Instant::now();
 
@@ -2528,16 +2804,20 @@ impl Execute for GyroflowPlugin {
                 let _host_stream_scope = gyroflow_plugin_base::cuda_native::HostStreamGuard::new(host_cuda_stream);
 
                 let time = in_args.get_time()?;
-                let mut instance_data_guard = RenderInstanceGuard(effect.get_instance_data::<InstanceData>()?);
-                let instance_data = &mut *instance_data_guard.0;
+                let mut instance_data_guard = RenderInstanceGuard {
+                    guard: effect.get_instance_data::<InstanceData>()?,
+                    pending_out: Some(&mut render_pending),
+                };
+                let instance_data = &mut *instance_data_guard.guard;
                 if trace_jianying { instance_data.trace_jianying_action(effect, "Render", Some(time)); }
-                let is_jianying = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.lemon.lvpro");
+                // OpenFX forbids parameter and property mutations during Render, so queue them
+                // for all hosts here and flush legally in SyncPrivateData or InstanceChanged.
+                instance_data.params.fields.buffer_host_writes = true;
                 if is_jianying {
                     let host_fps = instance_data.source_clip.get_frame_rate()?;
                     if !host_fps.is_finite() || host_fps <= 0.0 { return Err(Error::InvalidValue); }
                     instance_data.params.fields.host_fps = host_fps;
                     instance_data.jianying_protocol.time = time;
-                    instance_data.params.fields.buffer_host_writes = true;
                     static FIRST: std::sync::Once = std::sync::Once::new();
                     FIRST.call_once(|| log::info!(target: "jianying_ofx", "Render: OpenGL={:?} CUDA={:?} Metal={:?} OpenCL={:?}", in_args.get_opengl_enabled(), in_args.get_cuda_enabled(), in_args.get_metal_enabled(), in_args.get_opencl_enabled()));
                 }
@@ -2645,12 +2925,16 @@ impl Execute for GyroflowPlugin {
                     }
                 };
                 if let Some(raw) = persist_mismatch {
-                    let already_persisted = instance_data
-                        .detected_mismatch_mode
-                        .get_value()
-                        .unwrap_or_default();
+                    let already_persisted = InstanceData::read_hidden_string(
+                        &instance_data.params,
+                        &instance_data.detected_mismatch_mode,
+                    );
                     if already_persisted != raw {
-                        let _ = instance_data.detected_mismatch_mode.set_value(raw);
+                        let _ = InstanceData::write_hidden_string(
+                            &mut instance_data.params,
+                            &instance_data.detected_mismatch_mode,
+                            raw,
+                        );
                     }
                 }
 
@@ -2682,8 +2966,12 @@ impl Execute for GyroflowPlugin {
                 let host_trim_s = match fuscript_range {
                     Some(r) => {
                         let encoded = format!("{:.6}:{:.6}", r.0, r.1);
-                        if instance_data.detected_host_trim.get_value().unwrap_or_default() != encoded {
-                            let _ = instance_data.detected_host_trim.set_value(encoded);
+                        if InstanceData::read_hidden_string(&instance_data.params, &instance_data.detected_host_trim) != encoded {
+                            let _ = InstanceData::write_hidden_string(
+                                &mut instance_data.params,
+                                &instance_data.detected_host_trim,
+                                encoded,
+                            );
                         }
                         Some(r)
                     }
@@ -2693,13 +2981,17 @@ impl Execute for GyroflowPlugin {
                             // persisted window is stale (incl. full-span residue
                             // from earlier builds). Clear it so it cannot mask the
                             // project-trim fallback.
-                            if !instance_data.detected_host_trim.get_value().unwrap_or_default().is_empty() {
-                                let _ = instance_data.detected_host_trim.set_value(String::new());
+                            if !InstanceData::read_hidden_string(&instance_data.params, &instance_data.detected_host_trim).is_empty() {
+                                let _ = InstanceData::write_hidden_string(
+                                    &mut instance_data.params,
+                                    &instance_data.detected_host_trim,
+                                    String::new(),
+                                );
                             }
                             None
                         } else {
                             gyroflow_plugin_base::parse_host_trim_field(
-                                &instance_data.detected_host_trim.get_value().unwrap_or_default(),
+                                &InstanceData::read_hidden_string(&instance_data.params, &instance_data.detected_host_trim),
                             )
                         }
                     }
@@ -2912,10 +3204,14 @@ impl Execute for GyroflowPlugin {
                 }
 
                 if !instance_data.supports_output_size {
-                    let _ = instance_data.params.output_width.set_enabled(false);
-                    let _ = instance_data.params.output_height.set_enabled(false);
-                    let _ = instance_data.params.output_swap.set_enabled(false);
-                    let _ = instance_data.params.output_size_fit.set_enabled(false);
+                    for param in [
+                        Params::OutputWidth,
+                        Params::OutputHeight,
+                        Params::OutputSizeSwap,
+                        Params::OutputSizeToTimeline,
+                    ] {
+                        let _ = instance_data.params.set_enabled(param, false);
+                    }
                 }
                 /*if !instance_data.is_fusion_page {
                     let _ = instance_data.params.fusion_start_frame.set_enabled(false);
@@ -3060,7 +3356,7 @@ impl Execute for GyroflowPlugin {
                 if src_size.2 <= 0 { src_size.2 = src_size.0 * 4 * 4 }; // assuming 32-bit float
                 if out_size.2 <= 0 { out_size.2 = out_size.0 * 4 * 4 }; // assuming 32-bit float
 
-                let dont_draw_outside = instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap(); // TODO: unwrap
+                let dont_draw_outside = instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap_or(false);
                 // `Fit` and DontDrawOutside both rely on the centered-content-band assumption.
                 // FillCrop/CenterCrop/Stretch deliver a buffer whose entire extent is valid
                 // source pixels (1:1 crop or stretched fill), so the input rect collapses to
@@ -3339,7 +3635,15 @@ impl Execute for GyroflowPlugin {
                             OK
                         },
                         Err(e) => {
-                            log::warn!("Failed to render: {e:?}");
+                            if is_jianying {
+                                log::error!(
+                                    target: "jianying_ofx",
+                                    "Jianying render failed: {e:?} (wgpu={:?})",
+                                    wgpu::WgpuWrapper::get_info()
+                                );
+                            } else {
+                                log::warn!("Failed to render: {e:?}");
+                            }
                             FAILED
                         }
                     }
@@ -3347,15 +3651,15 @@ impl Execute for GyroflowPlugin {
                     FAILED
                 }
                 })();
-                if is_jianying {
-                    let pending = {
-                        let mut instance_guard = effect.get_instance_data::<InstanceData>()?;
-                        let instance = &mut *instance_guard;
-                        !instance.params.fields.pending.is_empty()
-                    };
-                    if pending || autoload_pending {
-                        let mut properties: EffectInstance = effect.properties()?;
-                        <i32 as RawSetter<_>>::set_at(&mut properties, c"OfxPropParamSetNeedsSyncing".as_ptr(), 0, &1)?;
+                if render_pending || autoload_pending {
+                    let mut properties: EffectInstance = effect.properties()?;
+                    let sync_res = <i32 as RawSetter<_>>::set_at(&mut properties, c"OfxPropParamSetNeedsSyncing".as_ptr(), 0, &1);
+                    if is_jianying {
+                        sync_res?;
+                    } else if ofx_action_trace_enabled() {
+                        log::info!(target: "ofx_trace", "Render requested OfxPropParamSetNeedsSyncing=1: {sync_res:?}");
+                    } else if let Err(err) = sync_res {
+                        log::debug!("Setting OfxPropParamSetNeedsSyncing failed: {err:?}");
                     }
                 }
                 result
@@ -3625,10 +3929,22 @@ impl Execute for GyroflowPlugin {
                     }
                 }
 
+                let supports_output_size = instance_data.supports_output_size;
                 effect.set_instance_data(instance_data)?;
-                // A host may synchronously notify InstanceChanged from this setter.
+                // A host may synchronously notify InstanceChanged from these setters.
                 // Publish the complete private state before making the first write.
-                if !is_jianying || instance_id_param.get_value().ok().as_deref() != Some(instance_id.as_str()) {
+                if !supports_output_size {
+                    let mut guard = effect.get_instance_data::<InstanceData>()?;
+                    for param in [
+                        Params::OutputWidth,
+                        Params::OutputHeight,
+                        Params::OutputSizeSwap,
+                        Params::OutputSizeToTimeline,
+                    ] {
+                        let _ = guard.params.set_enabled(param, false);
+                    }
+                }
+                if instance_id_param.get_value().ok().as_deref() != Some(instance_id.as_str()) {
                     let _ = instance_id_param.set_value(instance_id);
                 }
                 if is_jianying {
@@ -3655,6 +3971,12 @@ impl Execute for GyroflowPlugin {
                     effect.get_instance_data::<InstanceData>()?.jianying_protocol.changed(&name, reason, in_args.get_time()?);
                     OK
                 } else {
+                    let skip_flush = name == PLUGIN_UPDATE_GROUP
+                        || (reason == Change::PluginEdited
+                            && (name == "Status" || name == "InstanceId" || name.ends_with("ManuallyEdited")));
+                    if !skip_flush {
+                        self.flush_deferred_host_writes(effect, Some((&name, reason)))?;
+                    }
                     process_parameter_change(self, _plugin_context, effect, &name, reason)
                 }
             }
@@ -3671,7 +3993,10 @@ impl Execute for GyroflowPlugin {
                 result
             }
             SyncPrivateData(ref mut effect) => {
-                if !is_jianying { return REPLY_DEFAULT; }
+                if !is_jianying {
+                    self.flush_deferred_host_writes(effect, None)?;
+                    return OK;
+                }
                 if effect.get_instance_data::<InstanceData>()?.jianying_protocol.committing { return OK; }
                 let result = self.commit_jianying(_plugin_context, effect, None, true);
                 if trace_jianying {
@@ -3691,7 +4016,7 @@ impl Execute for GyroflowPlugin {
                 let instance_data = effect.get_instance_data::<InstanceData>()?;
                 let rod = instance_data.source_clip.get_region_of_definition(time)?;
                 let mut out_rod = rod;
-                if instance_data.plugin.original_output_size != (0, 0) && !instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap() { // TODO: unwrap
+                if instance_data.plugin.original_output_size != (0, 0) && !instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap_or(false) {
                     out_rod.x2 = instance_data.plugin.original_output_size.0 as f64;
                     out_rod.y2 = instance_data.plugin.original_output_size.1 as f64;
                 }
@@ -4046,7 +4371,7 @@ impl Execute for GyroflowPlugin {
                 }
 
                 let opencl_devices = gyroflow_plugin_base::opencl::OclWrapper::list_devices();
-                let wgpu_devices = std::thread::spawn(|| gyroflow_plugin_base::wgpu::WgpuWrapper::list_devices()).join().unwrap();
+                let wgpu_devices = std::thread::spawn(|| gyroflow_plugin_base::wgpu::WgpuWrapper::list_devices()).join().unwrap_or_default();
                 if !opencl_devices.is_empty() {
                     let _ = effect_properties.set_opencl_render_supported("true");
                     let _ = effect_properties.set_opengl_render_supported("true");

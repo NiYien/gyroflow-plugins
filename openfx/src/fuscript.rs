@@ -144,6 +144,22 @@ fn replace_frame_count(input: &str) -> String {
     }).to_string()
 }
 
+fn refresh_seed_needs_redraw(mismatch_mode: Option<&str>) -> bool {
+    // Fit is also the cold-start default before fuscript returns, so seeding Fit on an instance
+    // with no prior CurrentFileInfo produces the same geometry and needs no async FlipX redraw.
+    !matches!(mismatch_mode.map(str::trim), None | Some("") | Some("scaleToFit"))
+}
+
+fn flipx_redraw_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        matches!(
+            std::env::var("GYROFLOW_OFX_DISABLE_FLIPX_REDRAW").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "on" | "ON")
+        )
+    })
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct CurrentFileInfo {
@@ -507,6 +523,7 @@ impl CurrentFileInfo {
                                     // host-sizing fields only and leave the clip-level fields at
                                     // their empty defaults, so nothing downstream mistakes this
                                     // for a resolved clip.
+                                    let needs_redraw = refresh_seed_needs_redraw(info.mismatch_mode.as_deref());
                                     *lock = Some(Self {
                                         file_path: String::new(),
                                         project_path: None,
@@ -526,7 +543,7 @@ impl CurrentFileInfo {
                                         source_end_frame: None,
                                         queried_at: info.queried_at,
                                     });
-                                    true
+                                    needs_redraw
                                 }
                             }
                         };
@@ -540,7 +557,7 @@ impl CurrentFileInfo {
                         // triggering the redraw. Reap the child on a helper thread — `Child` does
                         // not reap on drop, and under a periodic refresh macOS/Linux would
                         // otherwise accumulate one zombie per window for the whole session.
-                        if changed {
+                        if changed && !flipx_redraw_disabled() {
                             let script = "c = Resolve():GetProjectManager():GetCurrentProject():GetCurrentTimeline():GetCurrentVideoItem();
                                               c:SetProperty('FlipX', c:GetProperty('FlipX'))";
                             if let Some(exe) = Self::get_fuscript() {
@@ -1168,5 +1185,16 @@ mod tests {
         assert!(s.is_ascii() && !s.contains('张'));
         assert!(s.contains("GF_ALLOW_DRT = 1\nGF_WANT_DRT = 1\nGF_LAST_KEY = '6162|1080|1920|scaleToFit'\n"));
         assert!(s.contains(&format!("GF_DRT_PATH = {}\n", lua_ascii_literal(&p.path))));
+    }
+
+    #[test]
+    fn refresh_seed_suppresses_redraw_only_for_fit_defaults() {
+        assert!(!refresh_seed_needs_redraw(None));
+        assert!(!refresh_seed_needs_redraw(Some("")));
+        assert!(!refresh_seed_needs_redraw(Some("scaleToFit")));
+        assert!(!refresh_seed_needs_redraw(Some(" scaleToFit ")));
+        assert!(refresh_seed_needs_redraw(Some("scaleToCrop")));
+        assert!(refresh_seed_needs_redraw(Some("centerCrop")));
+        assert!(refresh_seed_needs_redraw(Some("stretch")));
     }
 }

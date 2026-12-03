@@ -92,6 +92,11 @@ pub enum Action {
 	OpenGLContextAttached(ImageEffectHandle),
 	OpenGLContextDetached(ImageEffectHandle),
 
+	BeginInstanceEdit(ImageEffectHandle),
+	EndInstanceEdit(ImageEffectHandle),
+	GetFramesNeeded(ImageEffectHandle),
+	Unhandled,
+
 	GenericGlobal(GlobalAction, GenericPluginHandle),
 	GenericImageEffect(ImageEffectAction, ImageEffectHandle),
 }

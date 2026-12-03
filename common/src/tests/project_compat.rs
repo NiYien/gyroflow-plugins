@@ -152,3 +152,91 @@ fn pure_visual_zoom_actions_remain_enabled() {
     assert!(host.enabled[&Params::UseDynamicZoom]);
     assert!(!host.enabled[&Params::UseStaticZoom]);
 }
+
+#[test]
+fn gyroflow_proto_generic_polynomial_and_camera_stab_survive_project_load() {
+    let ibis_spline = serde_json::from_value(serde_json::json!({
+        "points": [[0.0, [4.0, -3.0, 0.2]], [1080.0, [5.0, -2.0, 0.25]]]
+    })).unwrap();
+    let ois_spline = serde_json::from_value(serde_json::json!({
+        "points": [[0.0, [1.0, -0.5, 0.0]], [1080.0, [1.0, -0.5, 0.0]]]
+    })).unwrap();
+
+    let mut md = gyroflow_core::gyro_source::FileMetadata {
+        is_gyroflow_proto: true,
+        keep_video_gyro: true,
+        has_accurate_timestamps: true,
+        frame_rate: Some(25.0),
+        detected_source: Some("Lumix S5II".into()),
+        raw_imu: (0..16)
+            .map(|i| gyroflow_core::telemetry_parser::util::IMUData {
+                timestamp_ms: i as f64 * 10.0,
+                gyro: Some([0.5, -0.3, 0.2]),
+                accl: Some([0.0, 0.0, 9.81]),
+                ..Default::default()
+            })
+            .collect(),
+        camera_stab_data: vec![gyroflow_core::gyro_source::CameraStabData {
+            sensor_size: (3840, 2160),
+            crop_area: (0.0, 0.0, 1920.0, 1080.0),
+            pixel_pitch: (3000, 3000),
+            ibis_spline,
+            ois_spline,
+            ..Default::default()
+        }],
+        lens_params: BTreeMap::from([(
+            0,
+            gyroflow_core::gyro_source::LensParams {
+                pixel_focal_length: Some((2000.0, 2010.0)),
+                principal_point: Some((1900.0, 1100.0)),
+                distortion_coefficients: vec![1.0, 0.02, -0.01, 0.002],
+                sensor_size_px: Some((3840, 2160)),
+                capture_area_size: Some((1920.0, 1080.0)),
+                readout_span_rows: Some(1080.0),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    md.duration_ms = 160.0;
+
+    let mut project: serde_json::Value = serde_json::from_str(
+        include_str!("../../tests/fixtures/embedded-gyro-scalar.gyroflow"),
+    ).unwrap();
+    project["gyro_source"]["file_metadata"] =
+        serde_json::json!(gyroflow_core::util::compress_to_base91_cbor(&md).unwrap());
+    project["calibration_data"] = serde_json::json!({
+        "calib_dimension": { "w": 3840, "h": 2160 },
+        "orig_dimension": { "w": 3840, "h": 2160 },
+        "distortion_model": "generic_polynomial",
+        "fisheye_params": {
+            "camera_matrix": [[2000.0, 0.0, 1900.0], [0.0, 2010.0, 1100.0], [0.0, 0.0, 1.0]],
+            "distortion_coeffs": [1.0, 0.02, -0.01, 0.002]
+        }
+    });
+
+    let dir = seq_tmp();
+    let path = dir.join("proto-generic-poly.gyroflow");
+    std::fs::write(&path, serde_json::to_vec(&project).unwrap()).unwrap();
+
+    let stab = load_through_plugin(&path);
+    assert_eq!(stab.lens.read().distortion_model.as_deref(), Some("generic_polynomial"));
+
+    {
+        let gyro = stab.gyro.read();
+        let metadata = gyro.file_metadata.read();
+        assert!(metadata.is_gyroflow_proto);
+        assert!(!metadata.camera_stab_data.is_empty());
+        assert_eq!(metadata.lens_params[&0].principal_point, Some((1900.0, 1100.0)));
+        assert_eq!(metadata.lens_params[&0].distortion_coefficients, vec![1.0, 0.02, -0.01, 0.002]);
+        assert_eq!(metadata.lens_params[&0].readout_span_rows, Some(1080.0));
+    }
+
+    let mut compute = gyroflow_core::stabilization::ComputeParams::from_manager(&stab);
+    assert_eq!(compute.distortion_model.id(), "generic_polynomial");
+    assert!(compute.distortion_model.uses_camera_mesh());
+    compute.calculate_camera_fovs();
+    assert!(compute.smoothing_uses_camera_view);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

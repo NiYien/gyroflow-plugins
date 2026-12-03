@@ -401,8 +401,9 @@ impl ClipInstance {
 
 impl Drop for Image {
 	fn drop(&mut self) {
-		self.drop_image()
-			.expect("Unable to drop image handle. This is likely a bug");
+		if let Err(err) = self.drop_image() {
+			error!("Unable to drop image handle: {:?}", err);
+		}
 	}
 }
 
