@@ -719,8 +719,8 @@ fn apply_render_parameters(
     // FCP normalizes host textures to top-down rows before entering the stabilizer.
     manager.params.write().framebuffer_inverted = false;
     manager.set_fov(parameters.fov);
-    manager.set_smoothing_param("smoothness", parameters.smoothness / 100.0);
-    manager.set_lens_correction_amount(parameters.lens_correction / 100.0);
+    // Apply horizon lock before smoothness so enabling horizon lock on Optimal path
+    // switches to Default before the host's smoothness value is written.
     manager.set_horizon_lock(
         parameters.horizon_lock_amount,
         parameters.horizon_lock_roll,
@@ -732,6 +732,8 @@ fn apply_render_parameters(
         0.0,
         0.0,
     );
+    manager.set_smoothing_param("smoothness", parameters.smoothness / 100.0);
+    manager.set_lens_correction_amount(parameters.lens_correction / 100.0);
     manager.set_adaptive_zoom(match parameters.zoom_mode {
         0 => 0.0,
         2 => -1.0,
@@ -3021,6 +3023,32 @@ mod tests {
                 .undistortion_invalidated
                 .load(std::sync::atomic::Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn enabling_horizon_lock_on_optimal_project_switches_to_default_and_preserves_smoothness() {
+        let project = parse_project(include_bytes!("../tests/fixtures/phase0-valid.gyroflow"))
+            .expect("fixture project");
+        assert_eq!(project.manager.smoothing.read().current().get_name(), "Optimal path");
+
+        let parameters = GFRenderParameters {
+            fov: 1.0,
+            smoothness: 37.0,
+            lens_correction: 100.0,
+            horizon_lock_amount: 50.0,
+            horizon_lock_roll: 2.5,
+            zoom_mode: 1,
+            overview: 0,
+            reserved: [0; 3],
+        };
+        apply_render_parameters(&project, &parameters).expect("apply parameters");
+
+        let smoothing = project.manager.smoothing.read();
+        assert_eq!(smoothing.current().get_name(), "Default");
+        assert!(smoothing.horizon_lock.lock_enabled);
+        assert_eq!(smoothing.horizon_lock.horizonlockpercent, 50.0);
+        assert_eq!(smoothing.horizon_lock.horizonroll, 2.5);
+        assert!((smoothing.current().get_parameter("smoothness") - 0.37).abs() < 1e-9);
     }
 
     #[test]
