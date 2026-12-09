@@ -657,16 +657,24 @@ fn source_timestamp_for_host(time: f64, clock_fps: f64, project_fps: f64,
 }
 
 // Speed factor between the project media duration and the host clip's reported
-// frame range (Resolve scales the range on retimed clips). Small deviations are
-// rounding noise, not retime — absorbed to 1.0, matching the historical Render
-// behavior ("for the rest users will use Fusion").
+// frame range. Hosts without Resolve 20's `OfxImageEffectPropSrcFrame` (such as
+// Resolve 17/18/19) can report a trimmed clip's out-point as `frame_range_max`,
+// making a tail-trimmed clip produce `duration_ms / duration_at_src_fps > 1.0`
+// indistinguishable from a speed-up retime and desynchronizing stabilization.
+// Tail-trimming can never make `frame_range_max` exceed the source media length,
+// so only slow-down / conformed-fps ratios (< 1.0, beyond rounding noise) are
+// inferred from the range; values >= 0.97 clamp to 1.0. Resolve 20+ overrides
+// `timestamp_us` directly via `get_src_frame()` for retimed clips.
 fn ofx_speed_stretch(duration_ms: f64, src_fps: f64, frame_range_max: f64) -> f64 {
     let mut speed_stretch = 1.0;
-    if frame_range_max > 0.0 {
+    if frame_range_max > 0.0 && src_fps > 0.0 && duration_ms > 0.0 {
         let duration_at_src_fps = (frame_range_max / src_fps) * 1000.0;
-        speed_stretch = ((duration_ms.round() / duration_at_src_fps.round()) * 100.0).floor() / 100.0;
+        let rounded_range_ms = duration_at_src_fps.round();
+        if rounded_range_ms > 0.0 {
+            speed_stretch = ((duration_ms.round() / rounded_range_ms) * 100.0).floor() / 100.0;
+        }
     }
-    if speed_stretch == 1.01 || speed_stretch == 0.99 || speed_stretch == 1.02 || speed_stretch == 0.98 || speed_stretch == 1.03 || speed_stretch == 0.97 {
+    if !speed_stretch.is_finite() || speed_stretch <= 0.0 || speed_stretch >= 0.97 {
         speed_stretch = 1.0;
     }
     speed_stretch
@@ -5391,15 +5399,36 @@ mod tests {
     }
 
     #[test]
-    fn ofx_speed_stretch_absorbs_rounding_noise_only() {
+    fn ofx_speed_stretch_does_not_treat_tail_trim_as_speedup() {
         // Exact match -> 1.0.
         assert_eq!(ofx_speed_stretch(10_000.0, 25.0, 250.0), 1.0);
-        // Rounding noise (1.01) is absorbed to 1.0.
+        // Rounding noise around 1.0 is absorbed to 1.0.
         assert_eq!(ofx_speed_stretch(10_100.0, 25.0, 250.0), 1.0);
-        // A real retime survives.
-        assert_eq!(ofx_speed_stretch(20_000.0, 25.0, 250.0), 2.0);
-        // No usable frame range -> neutral.
+        assert_eq!(ofx_speed_stretch(9_750.0, 25.0, 250.0), 1.0);
+        // Tail-trimmed clips have frame_range_max < full media frames (ratio > 1.0);
+        // never stretch them into a bogus speed-up (Resolve 17.4.6 C0684/C0693/C0710).
+        assert_eq!(ofx_speed_stretch(20_000.0, 25.0, 250.0), 1.0);
+        assert_eq!(ofx_speed_stretch(27_583.333, 24.0, 357.0), 1.0);
+        assert_eq!(ofx_speed_stretch(4_750.0, 24.0, 81.0), 1.0);
+        assert_eq!(ofx_speed_stretch(11_000.0, 24.0, 189.0), 1.0);
+        assert_eq!(ofx_speed_stretch(9_458.333, 24.0, 194.0), 1.0);
+        assert_eq!(ofx_speed_stretch(13_875.0, 24.0, 211.0), 1.0);
+        // Head-trimmed / untrimmed-tail clips remain 1.0.
+        assert_eq!(ofx_speed_stretch(29_000.0, 24.0, 695.0), 1.0);
+        // Slow-down / conformed-fps ratios (< 0.97) cannot come from tail trimming and survive.
+        assert_eq!(ofx_speed_stretch(10_000.0, 24.0, 600.0), 0.40);
+        assert_eq!(ofx_speed_stretch(10_000.0, 25.0, 500.0), 0.50);
+        // Degenerate or unusable inputs -> neutral.
         assert_eq!(ofx_speed_stretch(10_000.0, 25.0, 0.0), 1.0);
+        assert_eq!(ofx_speed_stretch(10_000.0, 0.0, 250.0), 1.0);
+        assert_eq!(ofx_speed_stretch(0.0, 25.0, 250.0), 1.0);
+        assert_eq!(ofx_speed_stretch(10.0, 25.0, 100_000.0), 1.0);
+        // Tail-trimmed source timestamps stay aligned with true source frame times.
+        let c0684_rate = ofx_speed_stretch_for_host(27_583.333, 24.0, 357.0, false);
+        assert_eq!(source_timestamp_for_host(88.0, 24.0, 24.0, c0684_rate, false).unwrap(), 3_666_667);
+        assert_eq!(source_timestamp_for_host(240.0, 24.0, 24.0, c0684_rate, false).unwrap(), 10_000_000);
+        let c0710_rate = ofx_speed_stretch_for_host(11_000.0, 24.0, 189.0, false);
+        assert_eq!(source_timestamp_for_host(73.0, 24.0, 24.0, c0710_rate, false).unwrap(), 3_041_667);
     }
 
     #[test]
