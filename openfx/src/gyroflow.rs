@@ -1467,6 +1467,139 @@ impl InstanceData {
         result
     }
 
+    fn disable_unsupported_output_size_params(&mut self) {
+        if !self.supports_output_size {
+            for param in [
+                Params::OutputWidth,
+                Params::OutputHeight,
+                Params::OutputSizeSwap,
+                Params::OutputSizeToTimeline,
+            ] {
+                let _ = self.params.set_enabled(param, false);
+            }
+        }
+    }
+
+    fn restore_non_persisted_ui_from_host(&mut self) {
+        let loaded_project = self.params.get_string(Params::LoadedProject).unwrap_or_default();
+        if !loaded_project.is_empty() {
+            let _ = self.params.set_label(Params::OpenGyroflow, gyroflow_plugin_base::t!("label.open_gyroflow_loaded"));
+            let mode = self.params.get_i32(Params::ZoomMode).unwrap_or(1);
+            let _ = self.params.set_enabled(Params::UseDynamicZoom, mode != 1);
+            let _ = self.params.set_enabled(Params::UseStaticZoom, mode != 2);
+        }
+        self.disable_unsupported_output_size_params();
+    }
+
+    fn prepare_non_jianying_project(&mut self, manager_cache: &ManagerCache) {
+        let path = self.params.get_string(Params::ProjectPath).unwrap_or_default();
+        if path.is_empty() {
+            self.disable_unsupported_output_size_params();
+            return;
+        }
+        let out_rect = self
+            .source_clip
+            .get_region_of_definition(0.0)
+            .ok()
+            .and_then(|r| {
+                let x1 = r.x1.round() as i32;
+                let y1 = r.y1.round() as i32;
+                let x2 = r.x2.round() as i32;
+                let y2 = r.y2.round() as i32;
+                (x2 > x1 && y2 > y1).then_some(RectI { x1, y1, x2, y2 })
+            })
+            .unwrap_or(RectI { x1: 0, y1: 0, x2: 0, y2: 0 });
+        match self.stab_manager(manager_cache, out_rect, false) {
+            Ok(stab) => {
+                let original_rotation = self.plugin.original_project_rotation;
+                let project_rotation = *self
+                    .project_video_rotation
+                    .get_or_insert_with(|| original_rotation.unwrap_or_else(|| stab.params.read().video_rotation));
+                match apply_openfx_input_rotation_override(
+                    self.is_fusion_page,
+                    project_rotation,
+                    &mut self.params,
+                    &stab,
+                ) {
+                    Ok(true) => {
+                        let use_gyroflows_keyframes = self.params.get_bool(Params::UseGyroflowsKeyframes).unwrap_or_default();
+                        let num_frames = self.plugin.num_frames;
+                        let fps = self.plugin.fps.max(1.0);
+                        self.plugin.cache_keyframes(&self.params, use_gyroflows_keyframes, num_frames, fps);
+                        self.applied_host_input_sizing = None;
+                        self.last_applied_stab = None;
+                        self.pre_mode_size = None;
+                        self.pre_mode_output_size = None;
+                        self.pre_mode_camera_matrix = None;
+                        self.pre_mode_calib_dimension = None;
+                    }
+                    Ok(false) => {}
+                    Err(e) => log::error!("input rotation override error: {e:?}"),
+                }
+                update_synchronization_status(&mut self.plugin, &mut self.params, &stab);
+            }
+            Err(e) => {
+                log::debug!("Eager project sync skipped/failed for {path:?}: {e:?}");
+            }
+        }
+        self.disable_unsupported_output_size_params();
+    }
+
+    fn prepare_non_jianying_on_create(&mut self, manager_cache: &ManagerCache) {
+        if let Some(path) = self.file_path.take() {
+            let project_path = self.params.get_string(Params::ProjectPath).unwrap_or_default();
+            let new_project_path = gyroflow_plugin_base::GyroflowPluginBase::get_project_path(&path).unwrap_or(path);
+            if project_path.is_empty() {
+                // Fresh drop or a host-cloned instance whose ProjectPath was not yet flushed:
+                // bind and populate all project parameters legally inside CreateInstance so hosts
+                // that do not invoke SyncPrivateData after Render (e.g. DaVinci Resolve) show
+                // accurate Inspector values and GetRegionOfDefinition immediately.
+                self.plugin.reload_values_from_project = true;
+                self.project_video_rotation = None;
+                self.expected_internal_project_path = Some(new_project_path.clone());
+                let _ = self.params.set_string(Params::ProjectPath, &new_project_path);
+                self.prepare_non_jianying_project(manager_cache);
+            } else if project_path != new_project_path {
+                // Paste-via-CreateInstance: all pasted params & manual-edit flags from source node B
+                // are already populated on this new instance, so capture the paste snapshot, rebind
+                // to clip A's project, and write the merged values legally in CreateInstance.
+                self.pending_paste_merge = Some(snapshot_paste_state(
+                    &self.params,
+                    &self.smoothness_manually_edited,
+                    &self.lens_correction_strength_manually_edited,
+                    &self.horizon_lock_amount_manually_edited,
+                    &self.zoom_mode_manually_edited,
+                    &self.input_rotation_manually_edited,
+                ));
+                self.plugin.reload_values_from_project = true;
+                self.project_video_rotation = None;
+                self.applied_host_input_sizing = None;
+                self.last_applied_stab = None;
+                self.pre_mode_size = None;
+                self.pre_mode_output_size = None;
+                self.pre_mode_camera_matrix = None;
+                self.pre_mode_calib_dimension = None;
+                self.host_input_sizing_stretch_warned = false;
+                self.expected_internal_project_path = Some(new_project_path.clone());
+                let _ = self.params.set_string(Params::ProjectPath, &new_project_path);
+                self.prepare_non_jianying_project(manager_cache);
+            } else if self.plugin.reload_values_from_project {
+                self.prepare_non_jianying_project(manager_cache);
+            } else {
+                // Saved project reopen: avoid disk I/O for every clip on timeline load;
+                // only restore non-persisted UI properties in O(1) from persisted params.
+                self.restore_non_persisted_ui_from_host();
+            }
+        } else {
+            let project_path = self.params.get_string(Params::ProjectPath).unwrap_or_default();
+            if !project_path.is_empty() && self.plugin.reload_values_from_project {
+                self.prepare_non_jianying_project(manager_cache);
+            } else if !project_path.is_empty() {
+                self.restore_non_persisted_ui_from_host();
+            }
+        }
+    }
+
     fn stab_manager(&mut self, manager_cache: &ManagerCache, output_rect: RectI, loading_pending_video_file: bool) -> Result<Arc<StabilizationManager>> {
         let out_size = ((output_rect.x2 - output_rect.x1) as usize, (output_rect.y2 - output_rect.y1) as usize);
 
@@ -2564,14 +2697,21 @@ fn process_parameter_change(this: &GyroflowPlugin, _plugin_context: &PluginConte
                             .unwrap_or_default();
                         if instance_data.expected_internal_project_path.as_deref() == Some(current_pp.as_str()) {
                             instance_data.expected_internal_project_path = None;
+                            // Plugin-initiated ProjectPath echo after eager CreateInstance/Browse sync:
+                            // do not evict the freshly-built manager or wipe TranslationStatus.
+                            if reason == Change::PluginEdited && !current_pp.is_empty() && !instance_data.plugin.managers.is_empty() {
+                                return OK;
+                            }
                         } else if !current_pp.is_empty() {
                             instance_data.paste_detected = true;
                         }
                     }
                     if clear_paste_shadow_for_explicit_reload(param) {
-                        // Explicit user request to re-derive A from disk: clear all five host
-                        // manual-edit flags so the next paste correctly sees "no manual edits"
-                        // and the reload's project default applies cleanly.
+                        // Explicit user request to re-derive A from disk: discard any pending
+                        // live-paste flag and clear all five host manual-edit flags so the next
+                        // paste correctly sees "no manual edits" and the reload's project default
+                        // applies cleanly.
+                        instance_data.paste_detected = false;
                         let _ = instance_data.input_rotation_manually_edited.set_value(false);
                         let _ = instance_data.smoothness_manually_edited.set_value(false);
                         let _ = instance_data.lens_correction_strength_manually_edited.set_value(false);
@@ -2615,6 +2755,12 @@ fn process_parameter_change(this: &GyroflowPlugin, _plugin_context: &PluginConte
                             }
                             instance_data.expected_internal_project_path = Some(new_pp);
                         }
+                    }
+                    let is_jianying_host = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.lemon.lvpro");
+                    if !is_jianying_host
+                        && matches!(param, Params::Browse | Params::OpenRecentProject | Params::ReloadProject | Params::LoadLens)
+                    {
+                        instance_data.prepare_non_jianying_project(&this.gyroflow_plugin.manager_cache);
                     }
                     if param == Params::InputRotation {
                         let project_rotation = openfx_project_rotation(
@@ -2862,6 +3008,11 @@ impl Execute for GyroflowPlugin {
                             instance_data.pre_mode_camera_matrix = None;
                             instance_data.pre_mode_calib_dimension = None;
                             instance_data.host_input_sizing_stretch_warned = false;
+                        } else {
+                            // Binding a previously empty ProjectPath must always load the project's
+                            // defaults even if InstanceId was already populated on a cloned instance.
+                            instance_data.plugin.reload_values_from_project = true;
+                            instance_data.project_video_rotation = None;
                         }
                         // Mark this write as plugin-initiated so the followup InstanceChanged
                         // for ProjectPath does not re-trigger paste detection in a loop.
@@ -3211,16 +3362,7 @@ impl Execute for GyroflowPlugin {
                     );
                 }
 
-                if !instance_data.supports_output_size {
-                    for param in [
-                        Params::OutputWidth,
-                        Params::OutputHeight,
-                        Params::OutputSizeSwap,
-                        Params::OutputSizeToTimeline,
-                    ] {
-                        let _ = instance_data.params.set_enabled(param, false);
-                    }
-                }
+                instance_data.disable_unsupported_output_size_params();
                 /*if !instance_data.is_fusion_page {
                     let _ = instance_data.params.fusion_start_frame.set_enabled(false);
                 }*/
@@ -3660,14 +3802,22 @@ impl Execute for GyroflowPlugin {
                 }
                 })();
                 if render_pending || autoload_pending {
-                    let mut properties: EffectInstance = effect.properties()?;
-                    let sync_res = <i32 as RawSetter<_>>::set_at(&mut properties, c"OfxPropParamSetNeedsSyncing".as_ptr(), 0, &1);
                     if is_jianying {
-                        sync_res?;
-                    } else if ofx_action_trace_enabled() {
-                        log::info!(target: "ofx_trace", "Render requested OfxPropParamSetNeedsSyncing=1: {sync_res:?}");
-                    } else if let Err(err) = sync_res {
-                        log::debug!("Setting OfxPropParamSetNeedsSyncing failed: {err:?}");
+                        let mut properties: EffectInstance = effect.properties()?;
+                        <i32 as RawSetter<_>>::set_at(&mut properties, c"OfxPropParamSetNeedsSyncing".as_ptr(), 0, &1)?;
+                    } else {
+                        // Per OpenFX 1.4 spec, kOfxPropParamSetNeedsSyncing belongs on ParameterSet.
+                        let sync_res = effect
+                            .parameter_set()
+                            .and_then(|ps| ps.properties())
+                            .and_then(|mut properties| {
+                                <i32 as RawSetter<_>>::set_at(&mut properties, c"OfxPropParamSetNeedsSyncing".as_ptr(), 0, &1)
+                            });
+                        if ofx_action_trace_enabled() {
+                            log::info!(target: "ofx_trace", "Render requested OfxPropParamSetNeedsSyncing=1: {sync_res:?}");
+                        } else if let Err(err) = sync_res {
+                            log::debug!("Setting OfxPropParamSetNeedsSyncing failed: {err:?}");
+                        }
                     }
                 }
                 result
@@ -3937,23 +4087,19 @@ impl Execute for GyroflowPlugin {
                     }
                 }
 
-                let supports_output_size = instance_data.supports_output_size;
                 effect.set_instance_data(instance_data)?;
                 // A host may synchronously notify InstanceChanged from these setters.
-                // Publish the complete private state before making the first write.
-                if !supports_output_size {
+                // Publish the complete private state and hold InstanceDataGuard across all
+                // CreateInstance writes so synchronous notifications are absorbed safely.
+                {
                     let mut guard = effect.get_instance_data::<InstanceData>()?;
-                    for param in [
-                        Params::OutputWidth,
-                        Params::OutputHeight,
-                        Params::OutputSizeSwap,
-                        Params::OutputSizeToTimeline,
-                    ] {
-                        let _ = guard.params.set_enabled(param, false);
+                    guard.disable_unsupported_output_size_params();
+                    if instance_id_param.get_value().ok().as_deref() != Some(instance_id.as_str()) {
+                        let _ = instance_id_param.set_value(instance_id);
                     }
-                }
-                if instance_id_param.get_value().ok().as_deref() != Some(instance_id.as_str()) {
-                    let _ = instance_id_param.set_value(instance_id);
+                    if !is_jianying {
+                        guard.prepare_non_jianying_on_create(&self.gyroflow_plugin.manager_cache);
+                    }
                 }
                 if is_jianying {
                     self.commit_jianying(_plugin_context, effect, None, !is_mac_jianying)?;
@@ -3989,7 +4135,20 @@ impl Execute for GyroflowPlugin {
                 }
             }
             EndInstanceChanged(ref mut effect, _) => {
-                if !is_jianying { return REPLY_DEFAULT; }
+                if !is_jianying {
+                    let mut guard = effect.get_instance_data::<InstanceData>()?;
+                    if guard.paste_detected {
+                        guard.prepare_non_jianying_project(&self.gyroflow_plugin.manager_cache);
+                        return OK;
+                    }
+                    let has_pending = !guard.params.fields.pending.is_empty();
+                    drop(guard);
+                    if has_pending {
+                        self.flush_deferred_host_writes(effect, None)?;
+                        return OK;
+                    }
+                    return REPLY_DEFAULT;
+                }
                 let plan = effect.get_instance_data::<InstanceData>()?.jianying_protocol.end()?;
                 let result = if let Some(plan) = plan { self.commit_jianying(_plugin_context, effect, Some(plan), true) } else { OK };
                 if trace_jianying {
@@ -4024,12 +4183,31 @@ impl Execute for GyroflowPlugin {
                 let instance_data = effect.get_instance_data::<InstanceData>()?;
                 let rod = instance_data.source_clip.get_region_of_definition(time)?;
                 let mut out_rod = rod;
-                if instance_data.plugin.original_output_size != (0, 0) && !instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).unwrap_or(false) {
+                let dont_draw_outside = instance_data
+                    .params
+                    .fields
+                    .pending
+                    .peek_bool(&instance_data.params.dont_draw_outside)
+                    .or_else(|| instance_data.params.get_bool_at_time(Params::DontDrawOutside, TimeType::Frame(time)).ok())
+                    .unwrap_or(false);
+                if instance_data.plugin.original_output_size != (0, 0) && !dont_draw_outside {
                     out_rod.x2 = instance_data.plugin.original_output_size.0 as f64;
                     out_rod.y2 = instance_data.plugin.original_output_size.1 as f64;
                 }
-                if let Ok(ow) = instance_data.params.get_f64(Params::OutputWidth)  { out_rod.x2 = ow; }
-                if let Ok(oh) = instance_data.params.get_f64(Params::OutputHeight) { out_rod.y2 = oh; }
+                let ow = instance_data
+                    .params
+                    .fields
+                    .pending
+                    .peek_f64(&instance_data.params.output_width)
+                    .or_else(|| instance_data.params.get_f64(Params::OutputWidth).ok());
+                let oh = instance_data
+                    .params
+                    .fields
+                    .pending
+                    .peek_f64(&instance_data.params.output_height)
+                    .or_else(|| instance_data.params.get_f64(Params::OutputHeight).ok());
+                if let Some(ow) = ow { out_rod.x2 = ow; }
+                if let Some(oh) = oh { out_rod.y2 = oh; }
                 out_args.set_effect_region_of_definition(out_rod)?;
 
                 OK

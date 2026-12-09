@@ -819,6 +819,16 @@ impl ParamSetHandle {
 	pub fn param_define_choice(&mut self, name: &str) -> Result<ParamChoice> {
 		self.param_define(ParamType::Choice, name)
 	}
+
+	pub fn properties(&self) -> Result<ParameterSet> {
+		let mut property_set_handle = std::ptr::null_mut();
+		suite_fn!(paramSetGetPropertySet in self.parameter;
+			self.inner, &mut property_set_handle as *mut _)?;
+		Ok(ParameterSet::wrap(PropertySetHandle::new(
+			property_set_handle,
+			self.property.clone(),
+		)))
+	}
 }
 
 impl AsProperties for ImageEffectHost {
