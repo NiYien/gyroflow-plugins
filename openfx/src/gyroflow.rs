@@ -2448,11 +2448,13 @@ fn discover_jianying_project(context: &PluginContext, effect: &mut ImageEffectHa
         {
             let mut instance_guard = effect.get_instance_data::<InstanceData>()?;
             let instance = &mut *instance_guard;
-            if !instance.params.project_path.get_value()?.is_empty()
-                || (instance.params.include_project_data.get_value()? && !instance.params.project_data.get_value()?.is_empty()) {
+            let bound_project = instance.params.project_path.get_value()?;
+            let manual_or_saved = !bound_project.is_empty() && !instance.jianying_autoload.matches_adopted(&bound_project);
+            if manual_or_saved || (instance.params.include_project_data.get_value()? && !instance.params.project_data.get_value()?.is_empty()) {
                 instance.jianying_autoload.stop();
                 return Ok(Default::default());
             }
+            if !bound_project.is_empty() { return Ok(Default::default()); }
         }
         let properties: EffectInstance = effect.properties()?;
         let source: Result<String> = RawGetter::get_at(&properties, c"NiYienJianyingSourcePath".as_ptr(), 0);
@@ -2499,9 +2501,16 @@ impl GyroflowPlugin {
         };
         let result = (|| {
             let autoload_project = if allow_autoload { discover_jianying_project(context, effect)?.project } else { None };
-            {
+            let restoring_autoload = {
                 let mut instance_guard = effect.get_instance_data::<InstanceData>()?;
                 let instance = &mut *instance_guard;
+                // An editor refresh can restore an empty snapshot after the initial adoption.
+                // Retry only the project verified for the current source.
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                let restoring_autoload = autoload_project.as_deref()
+                    .is_some_and(|project| instance.jianying_autoload.matches_adopted(project));
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                let restoring_autoload = false;
                 if instance.jianying_protocol.binding_changed()? {
                     instance.params.fields.pending.clear();
                 } else {
@@ -2509,7 +2518,7 @@ impl GyroflowPlugin {
                 }
                 // Identity allocation is separate from an explicit request to reload defaults.
                 let reload = instance.plugin.reload_values_from_project;
-                let mut id = if instance.jianying_protocol.source_replaced_without_new_identity()? {
+                let mut id = if !restoring_autoload && instance.jianying_protocol.source_replaced_without_new_identity()? {
                     instance.plugin.clear_stab(&self.gyroflow_plugin.manager_cache);
                     String::new()
                 } else { instance.params.instance_id.get_value()? };
@@ -2517,28 +2526,33 @@ impl GyroflowPlugin {
                 instance.plugin.reload_values_from_project = reload;
                 instance.params.set_string(Params::InstanceId, &id).map_err(|_| Error::InvalidAction)?;
                 if let Some(project) = &autoload_project {
-                    // Restore marked host edits after importing the automatically matched project defaults.
-                    instance.pending_paste_merge = Some(snapshot_paste_state(
-                        &instance.params,
-                        &instance.smoothness_manually_edited,
-                        &instance.lens_correction_strength_manually_edited,
-                        &instance.horizon_lock_amount_manually_edited,
-                        &instance.zoom_mode_manually_edited,
-                        &instance.input_rotation_manually_edited,
-                    ));
+                    if !restoring_autoload {
+                        // Restore marked host edits after importing the automatically matched project defaults.
+                        instance.pending_paste_merge = Some(snapshot_paste_state(
+                            &instance.params,
+                            &instance.smoothness_manually_edited,
+                            &instance.lens_correction_strength_manually_edited,
+                            &instance.horizon_lock_amount_manually_edited,
+                            &instance.zoom_mode_manually_edited,
+                            &instance.input_rotation_manually_edited,
+                        ));
+                    }
                     instance.params.set_string(Params::ProjectPath, project).map_err(|_| Error::InvalidAction)?;
-                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                    instance.jianying_autoload.stop();
-                    instance.plugin.reload_values_from_project = true;
+                    if !restoring_autoload {
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
+                        instance.jianying_autoload.adopted(project);
+                        instance.plugin.reload_values_from_project = true;
+                    }
                     log::info!(target: "jianying_ofx", "Automatically adopted verified exact project: {project}");
                 }
-            }
-            if autoload_project.is_some() || plan.as_ref().is_some_and(|p| p.binding_changed) {
+                restoring_autoload
+            };
+            if !restoring_autoload && (autoload_project.is_some() || plan.as_ref().is_some_and(|p| p.binding_changed)) {
                 process_parameter_change(self, context, effect, "ProjectPath", Change::PluginEdited)?;
             }
             effect.get_instance_data::<InstanceData>()?.prepare_jianying(&self.gyroflow_plugin.manager_cache)?;
             if let Some(plan) = plan {
-                if !plan.initial && !plan.binding_changed {
+                if !plan.initial && (!plan.binding_changed || restoring_autoload) {
                     for param in plan.changes {
                         if !super::jianying_protocol::Protocol::is_display(param)
                             && !matches!(param, Params::ProjectPath | Params::ProjectData | Params::InstanceId | Params::TranslationInitialized) {

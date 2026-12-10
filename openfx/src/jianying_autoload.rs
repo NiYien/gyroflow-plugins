@@ -69,6 +69,7 @@ pub(crate) struct Lookup<'a> {
 #[derive(Default)]
 pub(crate) struct State {
     stopped: bool,
+    adopted_project: Option<String>,
     candidates: HashMap<String, Option<String>>,
     transient_attempts: HashMap<String, u8>,
 }
@@ -123,8 +124,21 @@ impl State {
 
     pub(crate) fn is_stopped(&self) -> bool { self.stopped }
 
+    pub(crate) fn adopted(&mut self, project: &str) {
+        if cfg!(target_os = "macos") {
+            self.adopted_project = Some(project.to_owned());
+        } else {
+            self.stop();
+        }
+    }
+
+    pub(crate) fn matches_adopted(&self, project: &str) -> bool {
+        self.adopted_project.as_deref() == Some(project)
+    }
+
     pub(crate) fn stop(&mut self) {
         self.stopped = true;
+        self.adopted_project = None;
         self.candidates.clear();
         self.transient_attempts.clear();
     }
@@ -312,6 +326,26 @@ mod tests {
         assert_eq!(gyroflow_plugin_base::GyroflowPluginBase::get_project_path(source.to_str().unwrap()),
                    Some(project.to_str().unwrap().to_owned()));
         assert_eq!(fs::read(&project).unwrap(), before);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn jianying_autoload_can_restore_its_project_after_a_host_reset() {
+        let mut state = State::default();
+        let source = "/owned/clip.mov";
+        let project = "/owned/clip.gyroflow";
+        let other_source = "/owned/other.mov";
+        let other_project = "/owned/other.gyroflow";
+        assert_eq!(state.lookup_with(source, |_| Ok(project.to_owned())).project, Some(project));
+        state.adopted(project);
+        assert!(state.matches_adopted(project));
+        assert_eq!(state.lookup_with(source, |_| panic!("cached project")).project, Some(project));
+        assert_eq!(state.lookup_with(other_source, |_| Ok(other_project.to_owned())).project, Some(other_project));
+        assert!(!state.matches_adopted(other_project));
+
+        state.stop();
+        assert!(!state.matches_adopted(project));
+        assert!(state.lookup_with(source, |_| panic!("autoload stopped")).project.is_none());
     }
 
     #[test]

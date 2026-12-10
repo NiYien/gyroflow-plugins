@@ -74,7 +74,7 @@ inline const char* inspect_layout(const Module& module, const char* path, Layout
     if (!handle) return "dlopen_failed";
     const std::unique_ptr<void, decltype(&dlclose)> library(handle, dlclose);
     const Reader reader{mach_read};
-    const auto read_code = [&](const char* symbol, arm64::Code& code, const char* missing, const char* unreadable) -> const char* {
+    const auto read_code = [&](const char* symbol, auto& code, const char* missing, const char* unreadable) -> const char* {
         auto* function = dlsym(handle, symbol);
         if (!function) return missing;
         const auto address = reinterpret_cast<std::uintptr_t>(function);
@@ -82,7 +82,8 @@ inline const char* inspect_layout(const Module& module, const char* path, Layout
             || !reader.read(address, code.data(), sizeof(code))) return unreadable;
         return nullptr;
     };
-    arm64::Code source{}, image{}, message{};
+    arm64::SourceCode source{};
+    arm64::Code image{}, message{};
     if (const auto* error = read_code("_ZN17TEPluginProcessor20fetchFrameFromEditorERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEx",
             source, "missing_fetch_symbol", "unreadable_fetch_code")) return error;
     if (const auto* error = read_code("_ZN25TEOfxhImageEffectInstance8populateENSt3__18functionIFN8veplugin9FrameDataERKNS0_12basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEdddddEEE",

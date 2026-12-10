@@ -117,6 +117,7 @@ jobs:
         run: |
           just install-deps
           just ofx --command cargo test --locked -p gyroflow-plugin-base -p gyroflow-ofx sampling
+          just ofx --command cargo test --locked -p gyroflow-ofx --lib jianying_autoload
           just deploy
           python3 scripts/build_jianying_macos_package.py --verify target/GyroflowNiyien-Jianying-macos.zip --openfx-package target/GyroflowNiyien-OpenFX-macos.zip
           python3 scripts/notarize_jianying_package.py --zip target/GyroflowNiyien-Jianying-macos.zip --result target/jianying-notary-result.json

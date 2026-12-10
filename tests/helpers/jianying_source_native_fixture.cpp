@@ -208,7 +208,15 @@ asm(
     "cmp w9, w10\n"
     "mov w9, #0x6563\n"
     "ccmp w8, w9, #0, eq\n"
+#if FIXTURE_REVISION == 1
     "b.ne 1f\n"
+#else
+    // Jianying 12 branches over its early return to a request beyond the first 96 instructions.
+    "b.eq 4f\n"
+    "ret\n"
+    ".fill 88, 4, 0\n"
+    "4:\n"
+#endif
     "add x23, sp, #32\n"
     "add x0, sp, #32\n"
     "add x1, x20, #" STR(FIXTURE_SOURCE) "\n"

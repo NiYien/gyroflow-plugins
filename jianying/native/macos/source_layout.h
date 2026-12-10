@@ -9,6 +9,7 @@ using Instruction = std::uint32_t;
 constexpr unsigned sp = 31;
 constexpr std::size_t code_words = 96;
 using Code = std::array<Instruction, code_words>;
+using SourceCode = std::array<Instruction, 128>;
 
 inline unsigned dest(Instruction code) { return code & 31; }
 inline unsigned base(Instruction code) { return (code >> 5) & 31; }
@@ -27,7 +28,8 @@ inline bool compare(Instruction code, bool word = false) {
 inline bool branch_if(Instruction code, unsigned condition) {
     return (code & 0xff00001f) == (0x54000000 | condition);
 }
-inline bool moved_from(const Code& code, std::size_t end, unsigned to, unsigned from) {
+template<std::size_t N>
+inline bool moved_from(const std::array<Instruction, N>& code, std::size_t end, unsigned to, unsigned from) {
     return std::any_of(code.begin(), code.begin() + end,
         [=](Instruction word) { return move(word, from) && dest(word) == to; });
 }
@@ -46,17 +48,27 @@ inline bool source_guard(const Instruction* code) {
         && (code[1] & move_immediate) == 0x72a00000 && ((code[1] >> 5) & 0xffff) == 0x7275
         && dest(code[0]) == dest(code[1]) && compare(code[2], true) && right(code[2]) == dest(code[0])
         && (code[3] & move_immediate) == 0x52800000 && ((code[3] >> 5) & 0xffff) == 0x6563
-        && (code[4] & 0xffe0fc1f) == 0x7a400000 && right(code[4]) == dest(code[3])
-        && branch_if(code[5], 1);
+        && (code[4] & 0xffe0fc1f) == 0x7a400000 && right(code[4]) == dest(code[3]);
 }
 
-inline std::optional<std::size_t> source_member(const Code& code) {
+inline std::optional<std::size_t> source_member(const SourceCode& code) {
     std::optional<std::size_t> result;
     for (std::size_t guard = 0; guard + 6 <= code.size(); ++guard) {
         if (!source_guard(&code[guard])) continue;
+        const auto branch_index = guard + 5;
+        const auto branch = code[branch_index];
+        auto success = branch_index + 1;
+        // The matching path can fall through or jump forward over the early return.
+        if (branch_if(branch, 0)) {
+            const auto displacement = (branch >> 5) & 0x7ffff;
+            if (displacement <= 1 || displacement >= code.size() - branch_index) continue;
+            success = branch_index + displacement;
+        } else if (!branch_if(branch, 1)) {
+            continue;
+        }
         // The successful branch builds a frame request by assigning three consecutive
         // strings. Take the source of the first assignment, from the processor object.
-        for (auto i = guard + 6; i + 9 <= code.size() && i < guard + 34; ++i) {
+        for (auto i = success; i + 9 <= code.size() && i < success + 28; ++i) {
             const auto* op = &code[i];
             if (!add(op[0]) || dest(op[0]) != 0 || base(op[0]) != sp
                 || !add(op[1]) || dest(op[1]) != 1 || base(op[1]) == sp
@@ -71,7 +83,7 @@ inline std::optional<std::size_t> source_member(const Code& code) {
                 || !stride || base(op[6]) != request || immediate(op[6]) != 2 * stride
                 || !move(op[7], right(op[7])) || dest(op[7]) != 1
                 || !moved_from(code, guard, base(op[1]), 0)) continue;
-            const auto stack_alias = std::any_of(code.begin() + guard + 6, code.begin() + i,
+            const auto stack_alias = std::any_of(code.begin() + success, code.begin() + i,
                 [=](Instruction word) { return add(word) && dest(word) == request && base(word) == sp
                     && immediate(word) == immediate(op[0]); });
             if (!stack_alias) continue;
@@ -127,7 +139,7 @@ inline std::optional<std::size_t> message_member(const Code& code) {
     return result;
 }
 
-inline std::optional<Layout> discover(const Code& source, const Code& image, const Code& message) {
+inline std::optional<Layout> discover(const SourceCode& source, const Code& image, const Code& message) {
     const auto source_offset = source_member(source);
     const auto image_offset = image_member(image);
     const auto message_offset = message_member(message);
