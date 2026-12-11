@@ -1511,7 +1511,8 @@ impl GyroflowPluginBaseInstance {
                 log::info!("Interpolation: {:?}", stab.interpolation);
             }
 
-            if !path.ends_with(".gyroflow") {
+            let is_video = !path.ends_with(".gyroflow");
+            if is_video {
                 // §11.7: short-circuit the retry storm before invoking open_file.
                 if let Some(cached_msg) = check_not_found_cache(&path) {
                     return Err(format!("open_file (cached NotFound, retry throttled): {cached_msg}").into());
@@ -1958,13 +1959,19 @@ impl GyroflowPluginBaseInstance {
             // log shows which mutation actually triggers the rerun.
             let translation_changed = translation::apply(params, &stab)?;
             let post_snapshot = snapshot_compute_inputs(&stab);
-            let invalidation = if host_keyframe_changes.is_empty() {
+            // A video without a preset can have integrated gyro but no initial smoothing pass.
+            let needs_first_pass = is_video && {
+                let gyro = stab.gyro.read();
+                !gyro.quaternions.is_empty() && gyro.smoothed_quaternions.is_empty()
+            };
+            let invalidation = if host_keyframe_changes.is_empty() && !needs_first_pass {
                 post_mutation_invalidation(&pre_snapshot, &post_snapshot)
             } else {
                 Some(PostMutationInvalidation::Smoothing)
             };
             if let Some(invalidation) = invalidation {
                 let mut diff = pre_snapshot.diff(&post_snapshot);
+                if needs_first_pass { diff.push("initial_smoothing"); }
                 if !host_keyframe_changes.is_empty() { diff.push("host_keyframes"); }
                 log::info!(target: "stab.load", "post-mutation recompute fired, diff={diff:?} invalidation={} host_keyframes={host_keyframe_changes:?}", invalidation.as_str());
                 match invalidation {

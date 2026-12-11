@@ -14,6 +14,21 @@ fn load_through_plugin(path: &std::path::Path) -> Arc<StabilizationManager> {
 }
 
 #[test]
+#[ignore = "requires GYROFLOW_NYG1_FIXTURE and a clean GYROFLOW_DATA_DIR without default.gyroflow"]
+fn nyg1_video_computes_stabilization_on_first_load() {
+    let path = std::path::PathBuf::from(std::env::var_os("GYROFLOW_NYG1_FIXTURE").unwrap());
+    let stab = load_through_plugin(&path);
+    let gyro = stab.gyro.read();
+    let metadata = gyro.file_metadata.read();
+    assert!(metadata.is_gyroflow_proto && metadata.has_accurate_timestamps);
+    assert!(!metadata.raw_imu.is_empty() && !gyro.quaternions.is_empty());
+    assert!(!gyro.smoothed_quaternions.is_empty(), "missing first smoothing pass");
+    let params = stab.params.read();
+    assert!(params.frame_count > 0);
+    assert_eq!(params.fovs.len(), params.frame_count);
+}
+
+#[test]
 fn embedded_gyro_survives_scalar_and_dual_axis_lens_metadata() {
     let dir = seq_tmp();
     // An accessible external file must not replace the embedded, rebased samples.

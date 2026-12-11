@@ -188,13 +188,30 @@ fn metadata_matches(metadata: &fs::Metadata, sidecar: &Value, size: &str, modifi
         .is_some_and(|seconds| Some(seconds) == sidecar.get(modified).and_then(Value::as_u64)))
 }
 
+fn has_nyg1_gyro(source: &Path, size: u64) -> bool {
+    use gyroflow_plugin_base::gyroflow_core::telemetry_parser::{InputOptions, niyien::NiYienTelemetry, tags_impl::GroupId};
+
+    let Some(ext) = source.extension().and_then(|e| e.to_str()) else { return false; };
+    if !NiYienTelemetry::possible_extensions().iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return false;
+    }
+    // Probe only the embedded track. A generic metadata or sidecar match must not bind a clip.
+    let Ok(mut file) = fs::File::open(source) else { return false; };
+    let mut parser = NiYienTelemetry::default();
+    let options = InputOptions { probe_only: true, ..Default::default() };
+    let Ok(samples) = parser.parse(&mut file, size as usize, |_| {}, Default::default(), options) else { return false; };
+    parser.has_accurate_timestamps() && samples.iter().any(|s| {
+        s.tag_map.as_ref().is_some_and(|tags| tags.contains_key(&GroupId::Gyroscope))
+    })
+}
+
 fn resolve(input: &str) -> Result<String, ResolveError> {
     use ResolveFailure::*;
     let input_path = local_path(input).ok_or(NotAbsolute)?;
     let input_metadata = fs::metadata(&input_path).map_err(|error| io_failure(error, InputNotFound, InputIoError))?;
     if !input_metadata.is_file() { return Err(InputNotFile.into()); }
     let agency_path = input_path.with_extension("agency");
-    let source = match fs::metadata(&agency_path) {
+    let (source, source_size) = match fs::metadata(&agency_path) {
         Ok(metadata) if metadata.is_file() => {
             let bytes = fs::read(&agency_path).map_err(|error| io_failure(error, AgencyReadError, AgencyReadError))?;
             let sidecar: Value = serde_json::from_slice(&bytes).map_err(|_| AgencyInvalidJson)?;
@@ -215,14 +232,20 @@ fn resolve(input: &str) -> Result<String, ResolveError> {
                 || !metadata_matches(&input_metadata, &sidecar, "target_size", "target_modifyTime")? {
                 return Err(AgencyMetadataMismatch.into());
             }
-            source
+            (source, source_metadata.len())
         }
         Ok(_) => return Err(AgencyReadError.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => input_path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (input_path, input_metadata.len()),
         Err(error) => return Err(io_failure(error, AgencyReadError, AgencyReadError)),
     };
     let project_path = source.with_extension("gyroflow");
-    let metadata = fs::metadata(&project_path).map_err(|error| io_failure(error, ProjectNotFound, ProjectReadError))?;
+    let metadata = match fs::metadata(&project_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && has_nyg1_gyro(&source, source_size) => {
+            return Ok(source.to_string_lossy().into_owned());
+        }
+        Err(error) => return Err(io_failure(error, ProjectNotFound, ProjectReadError)),
+    };
     if !metadata.is_file() { return Err(ProjectReadError.into()); }
     let bytes = fs::read(&project_path).map_err(|error| io_failure(error, ProjectNotFound, ProjectReadError))?;
     let project: Value = serde_json::from_slice(&bytes).map_err(|_| ProjectInvalidJson)?;
@@ -291,6 +314,25 @@ mod tests {
         let candidate = state.candidate(&source_url).expect("The exact project for the file URL must resolve");
         // A file URL preserves the source identity across native path representations.
         assert_eq!(fs::canonicalize(candidate).unwrap(), fs::canonicalize(project).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires GYROFLOW_NYG1_FIXTURE pointing to telemetry-parser/tests/fixtures/nyg1_dcs5_lut_estab.mp4"]
+    fn jianying_autoload_nyg1_video_and_proxy_prefer_exact_project() {
+        let folder = fixture("nyg1");
+        let source = folder.join("camera.MOV");
+        fs::copy(std::env::var_os("GYROFLOW_NYG1_FIXTURE").unwrap(), &source).unwrap();
+        let proxy = folder.join("proxy.mp4");
+        fs::write(&proxy, b"proxy").unwrap();
+        let agency = sidecar_for(&proxy, &source);
+        fs::write(proxy.with_extension("agency"), serde_json::to_vec(&agency).unwrap()).unwrap();
+        let input = source.to_str().unwrap();
+        assert_eq!(State::default().candidate(input), Some(input));
+        assert_eq!(State::default().candidate(proxy.to_str().unwrap()), Some(input));
+        let project = project_for(&source, input);
+        assert_eq!(State::default().candidate(input), project.to_str());
+        fs::write(&project, b"invalid").unwrap();
+        assert!(State::default().candidate(input).is_none());
     }
 
     #[test]
